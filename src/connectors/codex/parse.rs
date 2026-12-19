@@ -83,6 +83,7 @@ impl CodexConnector {
         if let Some(target) = messages
             .iter_mut()
             .rev()
+            .take_while(|message| message.role != "user")
             .find(|m| Self::is_token_usage_target_message(m))
         {
             if !target.extra.is_object() {
@@ -124,6 +125,7 @@ impl CodexConnector {
         let existing = messages
             .iter()
             .rev()
+            .take_while(|message| message.role != "user")
             .find(|m| Self::is_token_usage_target_message(m))
             .and_then(|m| m.extra.pointer("/cass/token_usage"))
             .cloned();

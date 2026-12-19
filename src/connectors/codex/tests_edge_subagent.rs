@@ -767,6 +767,36 @@ fn scan_codex_rollouts(files: &[(&str, &str)]) -> Vec<NormalizedConversation> {
     CodexConnector::new().scan(&ctx).unwrap()
 }
 
+#[test]
+fn token_counts_do_not_cross_the_latest_user_boundary() {
+    for cumulative in [false, true] {
+        let token_event = |input: i64, output: i64| {
+            let payload = if cumulative {
+                json!({"type":"token_count","info":{
+                    "last_token_usage":{"input_tokens":input,"output_tokens":output},
+                    "total_token_usage":{"input_tokens":input,"output_tokens":output}
+                }})
+            } else {
+                json!({"type":"token_count","input_tokens":input,"output_tokens":output})
+            };
+            json!({"type":"event_msg","payload":payload})
+        };
+        let records = [
+            json!({"type":"response_item","payload":{"role":"user","content":"first"}}),
+            json!({"type":"response_item","payload":{"role":"assistant","content":"answer"}}),
+            token_event(100, 10),
+            json!({"type":"response_item","payload":{"role":"user","content":"second"}}),
+            token_event(999, 888),
+        ].map(|record| record.to_string()).join("\n");
+        let conversations = scan_codex_rollouts(&[("rollout-2026-11-12T00-00-00-bounded.jsonl", &records)]);
+        let messages = &conversations[0].messages;
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1].extra["cass"]["token_usage"]["input_tokens"], 100);
+        assert_eq!(messages[1].extra["cass"]["token_usage"]["output_tokens"], 10);
+        assert!(messages[2].extra.pointer("/cass/token_usage").is_none());
+    }
+}
+
 const SUB_PARENT: &str = "01a1781c-0000-4000-8000-000000000001";
 
 fn user_record(text: &str) -> String {

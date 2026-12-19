@@ -78,24 +78,45 @@ impl OpenCodeConnector {
         conn.execute("PRAGMA busy_timeout = 5000;")
             .with_context(|| "failed to set busy_timeout")?;
 
+        Self::extract_from_sqlite_connection(&conn, db_path, since_ts, progress_tick)
+    }
+
+    pub(super) fn extract_from_sqlite_connection(
+        conn: &Connection,
+        db_path: &Path,
+        since_ts: Option<i64>,
+        progress_tick: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Vec<NormalizedConversation>> {
+        conn.read_transaction(|conn| {
+            Self::extract_sqlite_snapshot(conn, db_path, since_ts, progress_tick)
+        })
+    }
+
+    fn extract_sqlite_snapshot(
+        conn: &Connection,
+        db_path: &Path,
+        since_ts: Option<i64>,
+        progress_tick: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Vec<NormalizedConversation>> {
         // OpenCode 2.0.x keeps its sessions in `session_v2` and their transcripts in
         // `session_message`, next to the 1.x `session`/`message`/`part` tables; a
         // 1.x session migrated to 2.x keeps its id in both. Later 2.x builds keep
         // 2.x sessions in `session` itself, still with `session_message`
         // transcripts (cass GH #504). `session_v2` rows come first so a migrated
         // session keeps its 2.x metadata when `seen_ids` below drops the 1.x row.
-        let has_session_v2 = sqlite_table_exists(&conn, "session_v2")?;
-        let has_session_message = sqlite_table_exists(&conn, "session_message")?;
+        let has_session_v2 = sqlite_table_exists(conn, "session_v2")?;
+        let has_session_message = sqlite_table_exists(conn, "session_message")?;
         let mut sessions: Vec<SqliteSession> = Vec::new();
         if has_session_v2 {
-            sessions.extend(Self::load_sqlite_sessions(&conn, "session_v2")?);
+            sessions.extend(Self::load_sqlite_sessions(conn, "session_v2")?);
         }
         // Without 2.x tables the 1.x `session` table is required, as before.
-        if !has_session_v2 || sqlite_table_exists(&conn, "session")? {
-            sessions.extend(Self::load_sqlite_sessions(&conn, "session")?);
+        if !has_session_v2 || sqlite_table_exists(conn, "session")? {
+            sessions.extend(Self::load_sqlite_sessions(conn, "session")?);
         }
         let has_v1_messages = !has_session_message
-            || (sqlite_table_exists(&conn, "message")? && sqlite_table_exists(&conn, "part")?);
+            || (sqlite_table_exists(conn, "message")? && sqlite_table_exists(conn, "part")?);
+        opencode_scan_tick(progress_tick, 0);
 
         // #372: on an incremental scan, restrict the (expensive) message/part
         // decode to the sessions that could possibly clear the cutoff, instead
@@ -125,13 +146,13 @@ impl OpenCodeConnector {
         });
 
         let mut messages_by_session = if has_v1_messages {
-            Self::load_sqlite_messages_by_session(&conn, keep_session_ids.as_ref(), progress_tick)?
+            Self::load_sqlite_messages_by_session(conn, keep_session_ids.as_ref(), progress_tick)?
         } else {
             HashMap::new()
         };
         let mut v2_messages_by_session = if has_session_message {
             Self::load_sqlite_v2_messages_by_session(
-                &conn,
+                conn,
                 keep_session_ids.as_ref(),
                 progress_tick,
             )?

@@ -241,6 +241,53 @@ fn sqlite_extract_empty_db() {
 }
 
 #[test]
+fn sqlite_extract_keeps_one_snapshot_across_session_and_message_queries() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::connectors::sqlite_sync::{OpenFlags, open_with_flags};
+
+    let dir = TempDir::new().unwrap();
+    let db_path = create_test_sqlite_db(dir.path());
+    let writer = open_test_connection(&db_path);
+    writer.execute("PRAGMA journal_mode = WAL;").unwrap();
+    writer.execute_batch(
+        "INSERT INTO session (id, title) VALUES ('s', 'before');
+         INSERT INTO message (id, session_id, data) VALUES ('m', 's', '{\"role\":\"user\"}');
+         INSERT INTO part (id, message_id, session_id, data)
+             VALUES ('p', 'm', 's', '{\"type\":\"text\",\"text\":\"before\"}');",
+    ).unwrap();
+    // Exercise the same extraction transaction on a live read connection.
+    // The production R29 opener may intentionally choose a private snapshot
+    // when a writer is in this process, which would mask this regression.
+    let reader = open_with_flags(
+        db_path.to_str().unwrap(), OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ).unwrap();
+    let changed = AtomicBool::new(false);
+    let tick = || {
+        if !changed.swap(true, Ordering::SeqCst) {
+            let other = open_test_connection(&db_path);
+            other.execute_batch(
+                "BEGIN;
+                 UPDATE session SET title = 'after' WHERE id = 's';
+                 UPDATE part SET data = '{\"type\":\"text\",\"text\":\"after\"}' WHERE id = 'p';
+                 COMMIT;",
+            ).unwrap();
+        }
+    };
+    let first = OpenCodeConnector::extract_from_sqlite_connection(
+        &reader, &db_path, None, Some(&tick),
+    ).unwrap();
+    assert!(changed.load(Ordering::SeqCst));
+    assert_eq!(first[0].title.as_deref(), Some("before"));
+    assert_eq!(first[0].messages[0].content, "before");
+    // Extraction must also promptly release the transaction for the next scan.
+    let second = OpenCodeConnector::extract_from_sqlite_connection(
+        &reader, &db_path, None, None,
+    ).unwrap();
+    assert_eq!(second[0].title.as_deref(), Some("after"));
+    assert_eq!(second[0].messages[0].content, "after");
+}
+
+#[test]
 fn sqlite_extract_skips_empty_messages() {
     let dir = TempDir::new().unwrap();
     let db_path = create_test_sqlite_db(dir.path());

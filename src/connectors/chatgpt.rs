@@ -556,7 +556,7 @@ impl ChatGptConnector {
                 }
             });
 
-            for (_, _, msg) in msg_nodes {
+            for (parent, node_id, msg) in msg_nodes {
                 // Get role
                 let role = msg
                     .get("author")
@@ -636,13 +636,17 @@ impl ChatGptConnector {
                     .map(String::from);
 
                 let mut extra = msg.clone();
-                if !invocations.is_empty()
-                    && let Some(obj) = extra.as_object_mut()
-                {
-                    obj.insert(
-                        "cass".to_string(),
-                        serde_json::json!({ "tool_call_count": invocations.len() }),
-                    );
+                if let Some(obj) = extra.as_object_mut() {
+                    let cass = obj.entry("cass").or_insert_with(|| serde_json::json!({}));
+                    if let Some(cass) = cass.as_object_mut() {
+                        cass.insert("chatgpt_graph".into(), serde_json::json!({
+                            "node_id": node_id,
+                            "parent_id": parent,
+                        }));
+                        if !invocations.is_empty() {
+                            cass.insert("tool_call_count".into(), Value::from(invocations.len()));
+                        }
+                    }
                 }
 
                 messages.push(NormalizedMessage {
@@ -746,6 +750,17 @@ impl ChatGptConnector {
                 "source": if is_encrypted { "chatgpt_desktop_encrypted" } else { "chatgpt_desktop" },
                 "model": val.get("model").and_then(|v| v.as_str()),
                 "encrypted": is_encrypted,
+                // Preserve topology separately from rendering order, including
+                // roots/system nodes that are not emitted as messages. Keep all
+                // branches until the caller chooses an explicit branch policy.
+                "current_node": val.get("current_node"),
+                "mapping_graph": val.get("mapping").and_then(Value::as_object).map(|mapping| {
+                    mapping.iter().map(|(id, node)| (id.clone(), serde_json::json!({
+                        "parent": node.get("parent"),
+                        "children": node.get("children"),
+                        "message_id": node.pointer("/message/id"),
+                    }))).collect::<serde_json::Map<String, Value>>()
+                }),
             }),
             messages,
         }))

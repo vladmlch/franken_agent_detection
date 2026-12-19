@@ -1305,3 +1305,34 @@ fn parse_conversation_extracts_tool_calls_plugin_and_recipient_invocations() {
         Some(3)
     );
 }
+
+#[test]
+fn mapping_keeps_branch_identity_and_current_node_without_dropping_retries() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("branches.json");
+    let conversation = json!({
+        "id":"branches", "current_node":"retry-b",
+        "mapping": {
+            "root":{"parent":null,"children":["user"],"message":null},
+            "user":{"parent":"root","children":["retry-a","retry-b"],"message":{
+                "id":"u","author":{"role":"user"},"content":{"parts":["Question"]},"create_time":1
+            }},
+            "retry-a":{"parent":"user","children":[],"message":{
+                "id":"a","author":{"role":"assistant"},"content":{"parts":["First answer"]},"create_time":3
+            }},
+            "retry-b":{"parent":"user","children":[],"message":{
+                "id":"b","author":{"role":"assistant"},"content":{"parts":["Retry answer"]},"create_time":2
+            }}
+        }
+    });
+    fs::write(&file, conversation.to_string()).unwrap();
+    let connector = ChatGptConnector { encryption_key: None };
+    let parsed = connector.parse_conversation_file(&file, None, false).unwrap().unwrap();
+    assert_eq!(parsed.messages.len(), 3);
+    assert_eq!(parsed.metadata["current_node"], "retry-b");
+    assert_eq!(parsed.metadata["mapping_graph"]["user"]["children"], json!(["retry-a","retry-b"]));
+    assert!(parsed.metadata["mapping_graph"].get("root").is_some());
+    let retry = parsed.messages.iter().find(|message| message.extra["id"] == "b").unwrap();
+    assert_eq!(retry.extra["cass"]["chatgpt_graph"]["node_id"], "retry-b");
+    assert_eq!(retry.extra["cass"]["chatgpt_graph"]["parent_id"], "user");
+}

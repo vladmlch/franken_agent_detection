@@ -25,28 +25,34 @@ jobs:
     timeout-minutes: 15
     outputs:
       version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
-
       - name: Resolve version from tag
         id: version
         shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             RAW_TAG="${GITHUB_REF#refs/tags/}"
           else
-            RAW_TAG="${{ inputs.tag }}"
+            RAW_TAG="${REQUESTED_TAG}"
           fi
-          if [[ -z "${RAW_TAG}" ]]; then
-            echo "Tag is required."
+          if [[ ! "${RAW_TAG}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "A version tag is required."
             exit 1
           fi
           VERSION="${RAW_TAG#v}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${RAW_TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.version.outputs.tag }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
 
       - name: Validate tag matches Cargo.toml version
         shell: bash
@@ -83,29 +89,35 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.verify.outputs.tag }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
 
       - name: Publish
-        if: ${{ env.CARGO_REGISTRY_TOKEN != '' }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
+          if [[ -z "${CARGO_REGISTRY_TOKEN}" ]]; then
+            echo "::error::CARGO_REGISTRY_TOKEN is required to publish a stable release."
+            exit 1
+          fi
           cargo publish --locked || {
-            if cargo search franken-agent-detection | grep -q '^franken-agent-detection '; then
-              echo "franken-agent-detection already published"
+            if curl --fail --silent --show-error --retry 3 \
+              "https://crates.io/api/v1/crates/franken-agent-detection/${VERSION}" \
+              | jq -e --arg version "${VERSION}" '.version.num == $version and .version.yanked == false'; then
+              echo "franken-agent-detection ${VERSION} already published"
             else
               exit 1
             fi
           }
 
-      - name: Warn when token is missing
-        if: ${{ env.CARGO_REGISTRY_TOKEN == '' }}
-        run: echo "::warning::CARGO_REGISTRY_TOKEN is not configured; skipping publish."
-
   github-release:
     name: Create GitHub Release
     needs: [verify, publish-crates]
-    if: ${{ always() && needs.verify.result == 'success' && (needs.publish-crates.result == 'success' || needs.publish-crates.result == 'skipped') && startsWith(github.ref, 'refs/tags/') }}
+    if: ${{ always() && needs.verify.result == 'success' && (needs.publish-crates.result == 'success' || needs.publish-crates.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -114,4 +126,5 @@ jobs:
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.verify.outputs.tag }}
           generate_release_notes: true

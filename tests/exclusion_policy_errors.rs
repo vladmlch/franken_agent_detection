@@ -357,6 +357,7 @@ fn assert_valid_case(case: &Case, public_only: bool) {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn exclusion_policy_child() {
     let Some(root) = std::env::var_os(CHILD_ROOT) else {
         return;
@@ -401,10 +402,15 @@ fn exclusion_policy_child() {
     if invalid {
         for (slug, factory) in get_connector_factories() {
             let connector = factory();
-            assert!(
-                connector.supports_streaming_scan(),
-                "connector {slug} must support streaming scan"
-            );
+            // Devin remains registered as a detection-only connector when
+            // its SQLite-backed scan feature is disabled. Its exclusion
+            // error contract is still checked below in either configuration.
+            if slug != "devin" || cfg!(feature = "devin") {
+                assert!(
+                    connector.supports_streaming_scan(),
+                    "connector {slug} must support streaming scan"
+                );
+            }
             let factory_case = Case {
                 provider: slug,
                 connector,

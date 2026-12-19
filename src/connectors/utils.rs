@@ -179,6 +179,12 @@ pub(crate) fn read_capped(path: &Path) -> std::io::Result<Option<String>> {
     capped::read_capped(path)
 }
 
+/// Apply the same opened-file byte limit before decrypting a binary store.
+#[cfg(feature = "chatgpt")]
+pub(crate) fn read_capped_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    capped::read_capped_bytes(path)
+}
+
 /// Verify that an already-opened [`std::fs::File`] descriptor refers to a
 /// regular file, rejecting directories, FIFOs, sockets, and device nodes.
 pub(crate) fn ensure_regular_file_fd(file: &std::fs::File) -> std::io::Result<()> {

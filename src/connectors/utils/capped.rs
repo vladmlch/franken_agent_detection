@@ -6,6 +6,10 @@ use std::path::Path;
 use super::MAX_SCAN_FILE_BYTES;
 
 pub(super) fn read_capped(path: &Path) -> io::Result<Option<String>> {
+    decode_utf8(read_capped_bytes(path)?)
+}
+
+pub(super) fn read_capped_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let file = super::open_regular_no_follow(path)?;
     // Inspect the opened object, not a potentially replaced pathname. Metadata
     // is only an optimization: the reader below enforces the limit even when
@@ -16,10 +20,10 @@ pub(super) fn read_capped(path: &Path) -> io::Result<Option<String>> {
     {
         return Ok(None);
     }
-    read_limited(file, MAX_SCAN_FILE_BYTES)
+    read_limited_bytes(file, MAX_SCAN_FILE_BYTES)
 }
 
-fn read_limited(reader: impl Read, limit: u64) -> io::Result<Option<String>> {
+fn read_limited_bytes(reader: impl Read, limit: u64) -> io::Result<Option<Vec<u8>>> {
     let probe_limit = limit
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read limit overflow"))?;
@@ -28,11 +32,18 @@ fn read_limited(reader: impl Read, limit: u64) -> io::Result<Option<String>> {
     if bytes.len() as u64 > limit {
         return Ok(None);
     }
+    Ok(Some(bytes))
+}
+
+fn decode_utf8(bytes: Option<Vec<u8>>) -> io::Result<Option<String>> {
     // Test the byte budget before UTF-8: a probe ending within a multibyte
     // character is an oversized source, not a corrupt accepted source.
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
+    bytes
+        .map(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
+        })
+        .transpose()
 }
 
 #[cfg(test)]
@@ -40,6 +51,20 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::io::{Cursor, Seek, Write};
+
+    fn read_limited(reader: impl Read, limit: u64) -> io::Result<Option<String>> {
+        decode_utf8(read_limited_bytes(reader, limit)?)
+    }
+
+    #[test]
+    fn binary_read_preserves_non_utf8_and_enforces_the_same_budget() {
+        let bytes = [0xff, 0x00, 0x80];
+        assert_eq!(read_limited_bytes(&bytes[..], 3).unwrap(), Some(bytes.to_vec()));
+        assert!(read_limited_bytes(&bytes[..], 2).unwrap().is_none());
+        let mut source = Endless::default();
+        assert!(read_limited_bytes(&mut source, 64).unwrap().is_none());
+        assert_eq!(source.bytes_read, 65);
+    }
 
     #[derive(Default)]
     struct Endless {

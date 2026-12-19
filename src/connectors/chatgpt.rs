@@ -448,32 +448,11 @@ impl ChatGptConnector {
         _since_ts: Option<i64>,
         is_encrypted: bool,
     ) -> Result<Option<NormalizedConversation>> {
-        // Safety check: Don't read files larger than 100MB to avoid OOM
-        const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
-        if let Ok(metadata) = fs::metadata(path)
-            && metadata.len() > MAX_FILE_BYTES
-        {
-            tracing::warn!(
-                path = %path.display(),
-                size_bytes = metadata.len(),
-                "skipping large file (>100MB)"
-            );
-            return Ok(None);
-        }
-
-        let content_bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        // Post-read backstop: when fs::metadata errored above (ancestor
-        // perms, TOCTOU unlink), the pre-read guard was skipped — enforce
-        // the cap on the buffer we actually hold so a metadata failure can
-        // never turn into an unbounded read + decrypt double-buffer.
-        if content_bytes.len() as u64 > MAX_FILE_BYTES {
-            tracing::warn!(
-                path = %path.display(),
-                size_bytes = content_bytes.len(),
-                "skipping large file (>100MB, post-read check)"
-            );
-            return Ok(None);
-        }
+        // Enforce the budget while reading, before decrypting or allocating
+        // a second buffer. Ciphertext is binary and must not be UTF-8 decoded.
+        let content_bytes = super::utils::read_capped_bytes(path)
+            .with_context(|| format!("read {}", path.display()))?
+            .with_context(|| format!("{} exceeds the 100 MiB read limit", path.display()))?;
 
         // Decrypt if necessary
         let content = if is_encrypted {

@@ -260,6 +260,35 @@ fn decrypt_file_fails_with_wrong_key() {
     );
 }
 
+#[test]
+fn bounded_binary_read_preserves_encrypted_conversations() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("encrypted.data");
+    let key = [42u8; KEY_SIZE];
+    let nonce_bytes = [0xffu8; NONCE_SIZE];
+    let nonce = Nonce::try_from(&nonce_bytes[..]).unwrap();
+    let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+    let plaintext = br#"{"id":"encrypted","messages":[{"role":"user","content":"hello"}]}"#;
+    let mut bytes = nonce_bytes.to_vec();
+    bytes.extend(cipher.encrypt(&nonce, plaintext.as_slice()).unwrap());
+    fs::write(&path, bytes).unwrap();
+    let connector = ChatGptConnector { encryption_key: Some(key) };
+    let conv = connector.parse_conversation_file(&path, None, true).unwrap().unwrap();
+    assert_eq!(conv.messages[0].content, "hello");
+    assert_eq!(conv.metadata["encrypted"], true);
+}
+
+#[test]
+fn bounded_binary_read_reports_oversized_sources() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("oversized.json");
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(super::super::utils::MAX_SCAN_FILE_BYTES + 1).unwrap();
+    let connector = ChatGptConnector { encryption_key: None };
+    let error = connector.parse_conversation_file(&path, None, false).unwrap_err();
+    assert!(error.to_string().contains("100 MiB"));
+}
+
 // =========================================================================
 // parse_conversation_file tests (mapping format)
 // =========================================================================

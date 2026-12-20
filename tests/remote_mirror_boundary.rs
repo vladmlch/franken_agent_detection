@@ -146,7 +146,32 @@ mod cursor {
             container,
             "~/.config/Cursor/User/workspaceStorage/selected/",
         );
-        assert_selected_scope(&CursorConnector::new(), &ctx, true);
+        let connector = CursorConnector::new();
+        let discover_err = connector
+            .discover_source_files(&ctx)
+            .expect_err("dangling selected leaf must surface as a discovery error");
+        assert!(format!("{discover_err:#}").contains("selected"));
+        assert_eq!(
+            discover_err
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound)
+        );
+        let mut streamed = Vec::new();
+        let scan_err = connector
+            .scan_with_callback(&ctx, &mut |conversation| {
+                streamed.push(conversation);
+                Ok(())
+            })
+            .expect_err("dangling selected leaf must surface as a scan error");
+        assert!(streamed.is_empty(), "container database must not be ingested");
+        assert!(format!("{scan_err:#}").contains("selected"));
+        assert_eq!(
+            scan_err
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound)
+        );
         assert_eq!(fs::read_link(&leaf).unwrap(), target);
         assert_eq!(fs::read(&file).unwrap(), bytes);
     }

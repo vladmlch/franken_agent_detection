@@ -22,7 +22,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use walkdir::WalkDir;
 
 use super::OpenCodeConnector;
 use super::parts::session_has_updates;
@@ -308,9 +307,11 @@ impl OpenCodeConnector {
 
     pub(super) fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
+        let mut failures = crate::connectors::checked_scan::ScanFailures::sources("OpenCode discovery");
         let mut out = Vec::new();
         Self::discover_sqlite_sources(ctx, &excluded_paths, &mut out);
-        Self::discover_legacy_storage_sources(ctx, &excluded_paths, &mut out);
+        Self::discover_legacy_storage_sources(ctx, &excluded_paths, &mut out, &mut failures);
+        failures.finish()?;
         Ok(out)
     }
 
@@ -352,6 +353,7 @@ impl OpenCodeConnector {
         ctx: &ScanContext,
         excluded_paths: &[PathBuf],
         out: &mut Vec<DiscoveredSourceFile>,
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
     ) {
         let mut seen_session_files = HashSet::new();
         for root in Self::storage_source_roots(ctx) {
@@ -365,15 +367,17 @@ impl OpenCodeConnector {
                 continue;
             }
 
-            let session_files: Vec<PathBuf> = WalkDir::new(&session_dir)
-                .into_iter()
-                .filter_entry(|entry| !path_is_excluded(entry.path(), excluded_paths))
-                .flatten()
-                .filter(|entry| entry.file_type().is_file())
-                .filter(|entry| !path_is_excluded(entry.path(), excluded_paths))
-                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-                .map(|entry| entry.path().to_path_buf())
-                .collect();
+            let session_files: Vec<PathBuf> = crate::connectors::checked_scan::checked_walk(
+                &session_dir,
+                usize::MAX,
+                |path| path_is_excluded(path, excluded_paths),
+                failures,
+            )
+            .filter(|entry| entry.file_type().is_file())
+            .filter(|entry| !path_is_excluded(entry.path(), excluded_paths))
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .map(|entry| entry.path().to_path_buf())
+            .collect();
 
             for session_file in session_files {
                 if !seen_session_files.insert(dedupe_path_key(&session_file)) {
@@ -400,6 +404,7 @@ impl OpenCodeConnector {
                     &part_dir,
                     excluded_paths,
                     out,
+                    failures,
                 );
             }
         }
@@ -412,6 +417,7 @@ impl OpenCodeConnector {
         part_dir: &Path,
         excluded_paths: &[PathBuf],
         out: &mut Vec<DiscoveredSourceFile>,
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
     ) {
         let Some(session_id) = session_file.file_stem().and_then(|name| name.to_str()) else {
             return;
@@ -421,19 +427,21 @@ impl OpenCodeConnector {
             return;
         }
 
-        for entry in WalkDir::new(&session_msg_dir)
-            .into_iter()
-            .filter_entry(|entry| !path_is_excluded(entry.path(), excluded_paths))
-            .flatten()
-        {
-            if !entry.file_type().is_file()
-                || path_is_excluded(entry.path(), excluded_paths)
-                || !entry.path().extension().is_some_and(|ext| ext == "json")
-            {
-                continue;
-            }
+        let message_files: Vec<PathBuf> = crate::connectors::checked_scan::checked_walk(
+            &session_msg_dir,
+            usize::MAX,
+            |path| path_is_excluded(path, excluded_paths),
+            failures,
+        )
+        .filter(|entry| {
+            entry.file_type().is_file()
+                && !path_is_excluded(entry.path(), excluded_paths)
+                && entry.path().extension().is_some_and(|ext| ext == "json")
+        })
+        .map(|entry| entry.path().to_path_buf())
+        .collect();
 
-            let message_file = entry.path().to_path_buf();
+        for message_file in message_files {
             out.push(
                 DiscoveredSourceFile::new(
                     "opencode",
@@ -444,7 +452,14 @@ impl OpenCodeConnector {
                 )
                 .with_fs_metadata(),
             );
-            Self::discover_legacy_message_parts(root, &message_file, part_dir, excluded_paths, out);
+            Self::discover_legacy_message_parts(
+                root,
+                &message_file,
+                part_dir,
+                excluded_paths,
+                out,
+                failures,
+            );
         }
     }
 
@@ -454,19 +469,21 @@ impl OpenCodeConnector {
         part_dir: &Path,
         excluded_paths: &[PathBuf],
         out: &mut Vec<DiscoveredSourceFile>,
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
     ) {
         let Some(message_id) = message_file.file_stem().and_then(|name| name.to_str()) else {
             return;
         };
         let message_part_dir = part_dir.join(message_id);
-        if path_is_excluded(&message_part_dir, excluded_paths) {
+        if !message_part_dir.exists() || path_is_excluded(&message_part_dir, excluded_paths) {
             return;
         }
-        for part_entry in WalkDir::new(&message_part_dir)
-            .into_iter()
-            .filter_entry(|entry| !path_is_excluded(entry.path(), excluded_paths))
-            .flatten()
-        {
+        for part_entry in crate::connectors::checked_scan::checked_walk(
+            &message_part_dir,
+            usize::MAX,
+            |path| path_is_excluded(path, excluded_paths),
+            failures,
+        ) {
             if !part_entry.file_type().is_file()
                 || path_is_excluded(part_entry.path(), excluded_paths)
                 || part_entry

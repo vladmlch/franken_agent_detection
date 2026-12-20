@@ -21,7 +21,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
-use walkdir::WalkDir;
 
 use super::jsonl::JsonlLines;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
@@ -181,13 +180,20 @@ impl QwenConnector {
     }
 
     /// Discovery stays pre-parse so malformed source artifacts can be mirrored.
-    fn session_files(root: &Path, include_legacy: bool) -> Vec<PathBuf> {
+    fn session_files(
+        root: &Path,
+        include_legacy: bool,
+        excluded_paths: &[PathBuf],
+        failures: &mut super::checked_scan::ScanFailures,
+    ) -> Vec<PathBuf> {
         let mut out = Vec::new();
         if !root.exists() {
             return out;
         }
 
-        for entry in WalkDir::new(root).into_iter().flatten() {
+        for entry in super::checked_scan::checked_walk(
+            root, usize::MAX, |path| path_is_excluded(path, excluded_paths), failures,
+        ) {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -244,6 +250,7 @@ impl QwenConnector {
 
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
+        let mut failures = super::checked_scan::ScanFailures::sources("Qwen discovery");
         let mut out = Vec::new();
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
         for source_root in Self::source_roots(ctx) {
@@ -251,7 +258,9 @@ impl QwenConnector {
             if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
-            for session_path in Self::session_files(&root.path, source_root.include_legacy) {
+            for session_path in Self::session_files(
+                &root.path, source_root.include_legacy, &excluded_paths, &mut failures,
+            ) {
                 if path_is_excluded(&session_path, &excluded_paths) {
                     continue;
                 }
@@ -308,6 +317,7 @@ impl QwenConnector {
                 }
             }
         }
+        failures.finish()?;
         Ok(out)
     }
 }
@@ -344,7 +354,9 @@ impl Connector for QwenConnector {
                 continue;
             }
 
-            for session_path in Self::session_files(&root.path, source_root.include_legacy) {
+            for session_path in Self::session_files(
+                &root.path, source_root.include_legacy, &excluded_paths, &mut failures,
+            ) {
                 if path_is_excluded(&session_path, &excluded_paths) {
                     continue;
                 }

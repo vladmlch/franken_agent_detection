@@ -936,15 +936,32 @@ fn unreadable_descriptor_dir_withholds_false_verdict() {
     // Only run the assertion when the OS enforces directory permissions
     // (e.g. non-root). Restore permissions before TempDir drops.
     let enforced = fs::read_dir(&sub_dir).is_err();
-    let convs = ag_scan(base);
+    let ctx = ScanContext::with_roots(
+        base.to_path_buf(),
+        vec![ScanRoot::local(base.to_path_buf())],
+        None,
+    );
+    let mut convs = Vec::new();
+    let result = AntigravityConnector::new().scan_with_callback(&ctx, &mut |conv| {
+        convs.push(conv);
+        Ok(())
+    });
     fs::set_permissions(&sub_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
     if enforced {
+        let err = result.expect_err("unreadable descriptor directory must defer a walk failure");
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
         let cm = ag_find(&convs, child);
         assert!(
             cm.get("is_subagent").is_none(),
             "unreadable descriptor directory must withhold false verdict: {cm:?}"
         );
+    } else {
+        result.unwrap();
     }
 }
 

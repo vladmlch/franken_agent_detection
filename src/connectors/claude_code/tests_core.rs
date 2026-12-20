@@ -539,13 +539,64 @@ fn discover_source_files_skips_explicitly_excluded_session_path() {
     let discovered = ClaudeCodeConnector::discover_sources_with_exclusions(
         &ctx,
         std::slice::from_ref(&active_session),
-    );
+    ).unwrap();
 
     let source_paths: Vec<_> = discovered
         .into_iter()
         .map(|source| source.source_path)
         .collect();
     assert_eq!(source_paths, vec![stable_session]);
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_and_read_failures_are_both_retained() {
+    let dir = TempDir::new().unwrap();
+    let claude_dir = make_test_claude_dir(dir.path());
+    let good = claude_dir.join("good.jsonl");
+    let unreadable = claude_dir.join("unreadable.jsonl");
+    let dangling = claude_dir.join("dangling.jsonl");
+    fs::write(
+        &good,
+        r#"{"type":"user","message":{"role":"user","content":"healthy"}}"#,
+    )
+    .unwrap();
+    fs::write(&unreadable, "{}").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("missing-target"), &dangling).unwrap();
+
+    let ctx = ScanContext::local_default(claude_dir, None);
+    let mut convs = Vec::new();
+    let err = super::scan::scan_claude_with_readers(
+        &ctx,
+        &mut |conv| {
+            convs.push(conv);
+            Ok(())
+        },
+        &[],
+        &mut SourceScanHooks::default(),
+        &mut |path| {
+            if path == unreadable {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated open failure",
+                ))
+            } else {
+                fs::File::open(path).map(std::io::BufReader::new)
+            }
+        },
+        &mut |path| fs::read_to_string(path),
+    )
+    .unwrap_err();
+    let rendered = format!("{err:#}");
+    assert_eq!(convs.len(), 1);
+    assert!(
+        rendered.contains("dangling.jsonl"),
+        "expected walk failure in combined error: {rendered}"
+    );
+    assert!(
+        rendered.contains("unreadable.jsonl"),
+        "expected read failure in combined error: {rendered}"
+    );
 }
 
 #[test]

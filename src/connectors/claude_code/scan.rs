@@ -48,33 +48,24 @@ pub(super) fn scan_claude_with_callback_with_exclusions(
     )
 }
 
-/// Retain one original error and a count, rather than buffering failures for
-/// an entire corpus. Callback failures bypass this source-only recovery.
-#[derive(Default)]
-struct SourceReadFailures {
-    first: Option<anyhow::Error>,
-    count: usize,
-}
-
-impl SourceReadFailures {
-    fn record(&mut self, path: &Path, operation: &str, error: io::Error) {
-        tracing::warn!(path = %path.display(), %error, operation, "claude_code skipping unreadable source");
-        self.count += 1;
-        if self.first.is_none() {
-            self.first =
-                Some(anyhow::Error::new(error).context(format!("{operation} {}", path.display())));
-        }
-    }
-
-    fn finish(self) -> Result<()> {
-        match self.first {
-            Some(error) => Err(error.context(format!(
-                "Claude Code scan could not read {} source(s)",
-                self.count
-            ))),
-            None => Ok(()),
-        }
-    }
+/// Retain the first typed failure and bounded sample paths rather than
+/// dropping read failures when traversal failures also occurred.
+fn record_source_io_failure(
+    failures: &mut crate::connectors::checked_scan::ScanFailures,
+    path: &Path,
+    operation: &str,
+    error: io::Error,
+) {
+    tracing::warn!(
+        path = %path.display(),
+        %error,
+        operation,
+        "claude_code skipping unreadable source"
+    );
+    failures.record(
+        path,
+        anyhow::Error::new(error).context(format!("{operation} {}", path.display())),
+    );
 }
 
 #[allow(clippy::too_many_lines)]
@@ -93,7 +84,7 @@ pub(super) fn scan_claude_with_readers<R: BufRead>(
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
 
     let mut file_count = 0;
-    let mut read_failures = SourceReadFailures::default();
+    let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Claude Code");
 
     for root in roots {
         let explicit_file_root = root.path.is_file();
@@ -112,7 +103,7 @@ pub(super) fn scan_claude_with_readers<R: BufRead>(
         let session_paths = if explicit_file_root {
             vec![scan_target.clone()]
         } else {
-            ClaudeCodeConnector::session_files(&scan_target)
+            ClaudeCodeConnector::session_files_checked(&scan_target, excluded_paths, &mut failures)
         };
 
         'sources: for path in session_paths {
@@ -187,7 +178,7 @@ pub(super) fn scan_claude_with_readers<R: BufRead>(
                 let reader = match open_jsonl(&path) {
                     Ok(reader) => reader,
                     Err(error) => {
-                        read_failures.record(&path, "open", error);
+                        record_source_io_failure(&mut failures, &path, "open", error);
                         continue;
                     }
                 };
@@ -202,7 +193,7 @@ pub(super) fn scan_claude_with_readers<R: BufRead>(
                     }
                     Err(error) => {
                         let io_err = error.downcast::<io::Error>()?;
-                        read_failures.record(&path, "read", io_err);
+                        record_source_io_failure(&mut failures, &path, "read", io_err);
                         // Never emit or certify an incompletely read source.
                         continue 'sources;
                     }
@@ -260,7 +251,7 @@ pub(super) fn scan_claude_with_readers<R: BufRead>(
             let content_string = match read_json(&path) {
                 Ok(content) => content,
                 Err(error) => {
-                    read_failures.record(&path, "read", error);
+                    record_source_io_failure(&mut failures, &path, "read", error);
                     continue;
                 }
             };
@@ -436,5 +427,5 @@ pub(super) fn scan_claude_with_readers<R: BufRead>(
         }
     }
 
-    read_failures.finish()
+    failures.finish()
 }

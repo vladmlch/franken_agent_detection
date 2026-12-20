@@ -1027,9 +1027,19 @@ fn unreadable_workspace_dir_does_not_block_own_header_false() {
         vec![ScanRoot::local(base.to_path_buf())],
         None,
     );
-    let convs = CursorConnector::new().scan(&ctx).unwrap();
+    let mut convs = Vec::new();
+    let result = CursorConnector::new().scan_with_callback(&ctx, &mut |conv| {
+        convs.push(conv);
+        Ok(())
+    });
     fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o755)).unwrap();
     if enforced {
+        let err = result.expect_err("unreadable workspace directory must defer a walk failure");
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
         let cc = convs
             .iter()
             .find(|x| x.external_id.as_deref() == Some(c))
@@ -1039,6 +1049,8 @@ fn unreadable_workspace_dir_does_not_block_own_header_false() {
             json!(false),
             "an unreadable sibling workspace dir cannot withhold an own-header false"
         );
+    } else {
+        result.unwrap();
     }
 }
 
@@ -1130,13 +1142,28 @@ fn unreadable_global_store_does_not_block_own_header_false() {
     drop(w);
     // Global exists but its directory is unreadable (metadata probe fails).
     fs::set_permissions(&global_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let enforced = fs::read_dir(&global_dir).is_err();
     let ctx = ScanContext::with_roots(
         base.to_path_buf(),
         vec![ScanRoot::local(base.to_path_buf())],
         None,
     );
-    let convs = CursorConnector::new().scan(&ctx).unwrap();
+    let mut convs = Vec::new();
+    let result = CursorConnector::new().scan_with_callback(&ctx, &mut |conv| {
+        convs.push(conv);
+        Ok(())
+    });
     fs::set_permissions(&global_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    if enforced {
+        let err = result.expect_err("unreadable global store directory must defer a walk failure");
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+    } else {
+        result.unwrap();
+    }
     let cc = convs
         .iter()
         .find(|x| x.external_id.as_deref() == Some(c))

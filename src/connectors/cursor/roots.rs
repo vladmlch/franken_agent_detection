@@ -251,7 +251,9 @@ impl CursorConnector {
         }
         // Cursor Agent transcripts (gh #306) — mirror scan_agent_transcripts so
         // discovery covers every scanned source (conformance contract).
-        Self::discover_agent_sources(ctx, &excluded_paths, &mut out);
+        let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Cursor discovery");
+        Self::discover_agent_sources(ctx, &excluded_paths, &mut out, &mut failures);
+        failures.finish()?;
         Ok(out)
     }
 

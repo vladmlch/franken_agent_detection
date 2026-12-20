@@ -38,7 +38,6 @@ pub fn skip_provably_empty_store(connector: &str, path: &Path) -> bool {
 }
 
 const MAX_FAILURE_SAMPLES: usize = 8;
-
 /// Streaming sibling of `collect_databases_checked` with the same F5
 /// contract, for the store connectors whose `scan_with_source_boundaries`
 /// walks discovered sources (master's source-boundary scan): healthy
@@ -190,10 +189,10 @@ impl ScanFailures {
                     .path()
                     .map_or_else(|| fallback_path.to_path_buf(), Path::to_path_buf);
                 let typed = if error.io_error().is_some() {
-                    match error.into_io_error() {
-                        Some(io_error) => anyhow::Error::new(io_error),
-                        None => unreachable!("checked error.io_error().is_some()"),
-                    }
+                    error.into_io_error().map_or_else(
+                        || unreachable!("checked error.io_error().is_some()"),
+                        anyhow::Error::new,
+                    )
                 } else {
                     anyhow::Error::new(error)
                 };
@@ -236,6 +235,21 @@ impl ScanFailures {
             }
         }
     }
+}
+
+/// Walk admitted paths while retaining traversal failures for the final scan
+/// result. Excluded subtrees are pruned before their entries are inspected.
+pub fn checked_walk<'a>(
+    root: &'a Path,
+    max_depth: usize,
+    excluded: impl Fn(&Path) -> bool + 'a,
+    failures: &'a mut ScanFailures,
+) -> impl Iterator<Item = walkdir::DirEntry> + 'a {
+    walkdir::WalkDir::new(root)
+        .max_depth(max_depth)
+        .into_iter()
+        .filter_entry(move |entry| !excluded(entry.path()))
+        .filter_map(move |item| failures.walk_dir_entry_or_record_failure(item, root))
 }
 
 /// Free-function helper delegating to
@@ -328,7 +342,7 @@ mod core_tests {
             );
             failures.record(
                 Path::new("second.jsonl"),
-                anyhow::Error::new(io::Error::new(io::ErrorKind::Other, "later failure")),
+                anyhow::Error::new(io::Error::other("later failure")),
             );
             let err = failures.finish().unwrap_err();
             assert_eq!(err.downcast_ref::<io::Error>().map(io::Error::kind), Some(kind));

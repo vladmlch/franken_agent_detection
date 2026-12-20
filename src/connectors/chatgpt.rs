@@ -53,7 +53,6 @@ use aes_gcm::{
 use anyhow::{Context, Result};
 use base64::prelude::*;
 use serde_json::Value;
-use walkdir::WalkDir;
 
 use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
@@ -338,9 +337,15 @@ impl ChatGptConnector {
         }
     }
 
-    fn conversation_files(dir_path: &Path) -> Vec<PathBuf> {
+    fn conversation_files(
+        dir_path: &Path,
+        excluded_paths: &[PathBuf],
+        failures: &mut super::checked_scan::ScanFailures,
+    ) -> Vec<PathBuf> {
         let mut files = Vec::new();
-        for entry in WalkDir::new(dir_path).max_depth(1).into_iter().flatten() {
+        for entry in super::checked_scan::checked_walk(
+            dir_path, 1, |path| path_is_excluded(path, excluded_paths), failures,
+        ) {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -392,6 +397,7 @@ impl ChatGptConnector {
     fn discover_sources(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let encryption_key = self.effective_encryption_key(ctx.allow_local_default_stores);
+        let mut failures = super::checked_scan::ScanFailures::sources("ChatGPT discovery");
         let mut out = Vec::new();
         for root in Self::source_roots(ctx) {
             if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
@@ -405,7 +411,7 @@ impl ChatGptConnector {
                 if is_encrypted && encryption_key.is_none() {
                     continue;
                 }
-                for path in Self::conversation_files(&dir_path) {
+                for path in Self::conversation_files(&dir_path, &excluded_paths, &mut failures) {
                     if path_is_excluded(&path, &excluded_paths)
                         || !file_modified_since(&path, ctx.since_ts)
                     {
@@ -424,6 +430,7 @@ impl ChatGptConnector {
                 }
             }
         }
+        failures.finish()?;
         Ok(out)
     }
 
@@ -472,11 +479,10 @@ impl ChatGptConnector {
         since_ts: Option<i64>,
         is_encrypted: bool,
     ) -> Result<Option<NormalizedConversation>> {
-        self.parse_conversation_file_with_key(path, since_ts, is_encrypted, self.encryption_key)
+        Self::parse_conversation_file_with_key(path, since_ts, is_encrypted, self.encryption_key)
     }
 
     fn parse_conversation_file_with_key(
-        &self,
         path: &Path,
         _since_ts: Option<i64>,
         is_encrypted: bool,
@@ -924,7 +930,7 @@ impl Connector for ChatGptConnector {
                 }
 
                 // Walk through conversation files
-                for path in Self::conversation_files(&dir_path) {
+                for path in Self::conversation_files(&dir_path, &excluded_paths, &mut failures) {
                     if path_is_excluded(&path, &excluded_paths)
                         || !file_modified_since(&path, ctx.since_ts)
                     {
@@ -944,7 +950,7 @@ impl Connector for ChatGptConnector {
                     }
                     ctx.tick();
 
-                    match self.parse_conversation_file_with_key(
+                    match Self::parse_conversation_file_with_key(
                         &path,
                         ctx.since_ts,
                         is_encrypted,

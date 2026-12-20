@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde_json::Value;
-use walkdir::WalkDir;
 
 use crate::connectors::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
 use crate::connectors::utils::{env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded};
@@ -100,9 +99,20 @@ impl super::ClaudeCodeConnector {
         roots
     }
 
+    #[cfg(test)]
     pub(super) fn session_files(scan_target: &Path) -> Vec<PathBuf> {
+        Self::session_files_checked(scan_target, &[], &mut crate::connectors::checked_scan::ScanFailures::sources("Claude Code"))
+    }
+
+    pub(super) fn session_files_checked(
+        scan_target: &Path,
+        excluded_paths: &[PathBuf],
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
+    ) -> Vec<PathBuf> {
         let mut files = Vec::new();
-        for entry in WalkDir::new(scan_target).into_iter().flatten() {
+        for entry in crate::connectors::checked_scan::checked_walk(
+            scan_target, usize::MAX, |path| path_is_excluded(path, excluded_paths), failures,
+        ) {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -244,17 +254,18 @@ impl super::ClaudeCodeConnector {
     }
 
     pub(super) fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
-        Ok(Self::discover_sources_with_exclusions(
+        Self::discover_sources_with_exclusions(
             ctx,
             &excluded_scan_paths_from_env()?,
-        ))
+        )
     }
 
     pub(super) fn discover_sources_with_exclusions(
         ctx: &ScanContext,
         excluded_paths: &[PathBuf],
-    ) -> Vec<DiscoveredSourceFile> {
+    ) -> Result<Vec<DiscoveredSourceFile>> {
         let mut out = Vec::new();
+        let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Claude Code discovery");
         for root in Self::source_roots(ctx) {
             let scan_target = root.path.clone();
             if !scan_target.exists() {
@@ -263,7 +274,7 @@ impl super::ClaudeCodeConnector {
             let session_paths = if scan_target.is_file() {
                 vec![scan_target]
             } else {
-                Self::session_files(&scan_target)
+                Self::session_files_checked(&scan_target, excluded_paths, &mut failures)
             };
             for path in session_paths {
                 if path_is_excluded(&path, excluded_paths) {
@@ -288,6 +299,7 @@ impl super::ClaudeCodeConnector {
                 );
             }
         }
-        out
+        failures.finish()?;
+        Ok(out)
     }
 }

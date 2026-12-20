@@ -54,7 +54,6 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use walkdir::WalkDir;
 
 use super::scan::{DiscoveredSourceFile, ScanContext};
 use super::utils::{dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded};
@@ -287,10 +286,9 @@ impl Connector for OpenCodeConnector {
             }
 
             // Collect all session files
-            let session_files: Vec<PathBuf> = WalkDir::new(&session_dir)
-                .into_iter()
-                .filter_entry(|e| !path_is_excluded(e.path(), &excluded_paths))
-                .flatten()
+            let mut session_files: Vec<PathBuf> = super::checked_scan::checked_walk(
+                &session_dir, usize::MAX, |path| path_is_excluded(path, &excluded_paths), &mut failures,
+            )
                 .filter(|e| e.file_type().is_file())
                 .filter(|e| !path_is_excluded(e.path(), &excluded_paths))
                 .filter(|e| {
@@ -301,6 +299,7 @@ impl Connector for OpenCodeConnector {
                 })
                 .map(|e| e.path().to_path_buf())
                 .collect();
+            session_files.sort();
 
             for session_file in session_files {
                 if !seen_session_files.insert(dedupe_path_key(&session_file)) {
@@ -333,7 +332,12 @@ impl Connector for OpenCodeConnector {
                 let messages = if session_msg_dir.exists()
                     && !path_is_excluded(&session_msg_dir, &excluded_paths)
                 {
-                    load_messages_with_exclusions(&session_msg_dir, &part_dir, &excluded_paths)?
+                    load_messages_with_exclusions(
+                        &session_msg_dir,
+                        &part_dir,
+                        &excluded_paths,
+                        &mut failures,
+                    )?
                 } else {
                     Vec::new()
                 };

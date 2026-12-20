@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
-use walkdir::WalkDir;
 
 use super::json_stream::{
     JsonContainerKind, drive_seq_stream, peek_json_container, stream_json_array_after_peek,
@@ -327,7 +326,16 @@ impl GeminiConnector {
 
     /// Find all legacy JSON and current event-sourced JSONL session files.
     /// Structure: `~/.gemini/tmp/<project>/chats/session-*.{json,jsonl}`.
+    #[cfg(test)]
     fn session_files(root: &Path) -> Vec<PathBuf> {
+        Self::session_files_checked(root, &[], &mut super::checked_scan::ScanFailures::sources("Gemini"))
+    }
+
+    fn session_files_checked(
+        root: &Path,
+        excluded_paths: &[PathBuf],
+        failures: &mut super::checked_scan::ScanFailures,
+    ) -> Vec<PathBuf> {
         if root.is_file() {
             return if Self::is_session_file(root) {
                 vec![root.to_path_buf()]
@@ -337,7 +345,9 @@ impl GeminiConnector {
         }
 
         let mut files = Vec::new();
-        for entry in WalkDir::new(root).into_iter().flatten() {
+        for entry in super::checked_scan::checked_walk(
+            root, usize::MAX, |path| path_is_excluded(path, excluded_paths), failures,
+        ) {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -410,12 +420,13 @@ impl GeminiConnector {
 
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
+        let mut failures = super::checked_scan::ScanFailures::sources("Gemini discovery");
         let mut out = Vec::new();
         for root in Self::source_roots(ctx) {
             if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
-            for file in Self::session_files(&root.path) {
+            for file in Self::session_files_checked(&root.path, &excluded_paths, &mut failures) {
                 if path_is_excluded(&file, &excluded_paths)
                     || !file_modified_since(&file, ctx.since_ts)
                 {
@@ -433,6 +444,7 @@ impl GeminiConnector {
                 );
             }
         }
+        failures.finish()?;
         Ok(out)
     }
 
@@ -1077,7 +1089,7 @@ fn scan_gemini_with_hooks(
             continue;
         }
 
-        let files = GeminiConnector::session_files(&root.path);
+        let files = GeminiConnector::session_files_checked(&root.path, &excluded_paths, &mut failures);
 
         for file in files {
             // Skip files excluded or not modified since last scan (incremental indexing)

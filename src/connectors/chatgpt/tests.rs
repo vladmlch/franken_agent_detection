@@ -193,7 +193,9 @@ fn conversation_files_returns_sorted_order() {
     fs::write(dir.path().join("a.json"), "{}").unwrap();
     fs::write(dir.path().join("ignore.txt"), "x").unwrap();
 
-    let files = ChatGptConnector::conversation_files(dir.path());
+    let mut failures = crate::connectors::checked_scan::ScanFailures::sources("ChatGPT");
+    let files = ChatGptConnector::conversation_files(dir.path(), &[], &mut failures);
+    failures.finish().unwrap();
     assert_eq!(files.len(), 2);
 
     let names: Vec<_> = files

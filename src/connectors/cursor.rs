@@ -101,7 +101,8 @@ impl CursorConnector {
         // Transcript inventory and its fresh subset. The merge (§6.4) always
         // reads both halves of a session: the inventory feeds the merges
         // regardless of mtime, the fresh subset decides what is emitted.
-        let inventory = Self::agent_transcript_inventory(ctx, excluded_paths);
+        let mut failures = super::checked_scan::ScanFailures::new("Cursor");
+        let inventory = Self::agent_transcript_inventory(ctx, excluded_paths, &mut failures);
         let fresh_transcripts: Vec<(ScanRoot, PathBuf)> = inventory
             .iter()
             .filter(|(_, transcript)| {
@@ -119,7 +120,6 @@ impl CursorConnector {
             }
         }
         let mut merged_sids: HashSet<String> = HashSet::new();
-        let mut failures = super::checked_scan::ScanFailures::new("Cursor");
 
         // Composer (`state.vscdb` -> `composerData:*`).
         //

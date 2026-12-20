@@ -4,7 +4,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use walkdir::WalkDir;
 
 use super::CodexConnector;
 use super::parse::{parse_rollout_segment, update_time_bounds};
@@ -169,13 +168,50 @@ impl CodexConnector {
             .map(Path::to_path_buf)
     }
 
+    #[cfg(test)]
     pub(super) fn rollout_files(root: &Path) -> Vec<PathBuf> {
+        Self::rollout_files_checked(
+            root,
+            &CodexScanExclusions { physical_paths: Vec::new(), jsonl_files: HashSet::new() },
+            &mut crate::connectors::checked_scan::ScanFailures::sources("Codex"),
+        )
+    }
+
+    fn rollout_files_checked(
+        root: &Path,
+        exclusions: &CodexScanExclusions,
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
+    ) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let sessions = Self::sessions_dir(root);
         if !sessions.exists() {
             return out;
         }
-        for entry in WalkDir::new(sessions).into_iter().flatten() {
+        for item in walkdir::WalkDir::new(&sessions)
+            .into_iter()
+            .filter_entry(|entry| {
+                !(entry.file_type().is_dir() && exclusions.excludes(entry.path()))
+            })
+        {
+            // Keep excluded segment files visible to `segments::group` so one
+            // excluded segment still withdraws the whole thread instead of
+            // leaving a partial conversation; skip symlink/walk checks for
+            // excluded paths so they never trigger deferred failures.
+            let excluded = item
+                .as_ref()
+                .is_ok_and(|entry| exclusions.excludes(entry.path()));
+            let entry = if excluded {
+                match item {
+                    Ok(entry) => entry,
+                    Err(_) => continue,
+                }
+            } else {
+                let Some(entry) = failures.walk_dir_entry_or_record_failure(item, &sessions)
+                else {
+                    continue;
+                };
+                entry
+            };
             if entry.file_type().is_file() {
                 match RolloutFormat::of(entry.path()) {
                     // Codex removes the plain rollout once the compressed one
@@ -197,7 +233,11 @@ impl CodexConnector {
     /// before exclusions and freshness. An explicit file naming a thread
     /// expands to that thread's segments: a continuation scoped on its own
     /// must still produce the whole conversation under the thread's identity.
-    pub(super) fn rollout_candidates(ctx: &ScanContext) -> Vec<segments::Candidate> {
+    pub(super) fn rollout_candidates(
+        ctx: &ScanContext,
+        exclusions: &CodexScanExclusions,
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
+    ) -> Vec<segments::Candidate> {
         let mut out = Vec::new();
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
         let mut walked: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
@@ -226,7 +266,7 @@ impl CodexConnector {
             let siblings = thread.as_ref().map(|name| {
                 walked
                     .entry(sessions_dir.clone())
-                    .or_insert_with(|| Self::rollout_files(&sessions_dir))
+                    .or_insert_with(|| Self::rollout_files_checked(&sessions_dir, exclusions, failures))
                     .iter()
                     .filter(|path| {
                         segments::SegmentName::of(path)
@@ -238,7 +278,7 @@ impl CodexConnector {
             let mut files = siblings.unwrap_or_else(|| {
                 explicit_file
                     .clone()
-                    .map_or_else(|| Self::rollout_files(&home), |path| vec![path])
+                    .map_or_else(|| Self::rollout_files_checked(&home, exclusions, failures), |path| vec![path])
             });
             if thread.is_some() {
                 // The walk drops a compressed file whose plain twin exists.
@@ -359,9 +399,10 @@ impl CodexConnector {
 
     pub(super) fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = CodexScanExclusions::from_env()?;
+        let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Codex discovery");
         let mut out = Vec::new();
 
-        for thread in segments::group(Self::rollout_candidates(ctx)) {
+        for thread in segments::group(Self::rollout_candidates(ctx, &excluded_paths, &mut failures)) {
             // A thread is reconstructed from every segment, so one excluded
             // segment withdraws the whole thread instead of a fragment.
             if thread
@@ -388,6 +429,7 @@ impl CodexConnector {
             }
         }
 
+        failures.finish()?;
         Ok(out)
     }
 }
@@ -457,7 +499,7 @@ pub(super) fn scan_codex_with_hooks(
     let excluded_paths = CodexScanExclusions::from_env()?;
     let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Codex");
 
-    for thread in segments::group(CodexConnector::rollout_candidates(ctx)) {
+    for thread in segments::group(CodexConnector::rollout_candidates(ctx, &excluded_paths, &mut failures)) {
         // Excluded sources must not reach pre-parse hooks or completions, and
         // one excluded segment withdraws the whole thread: a fragment would
         // replace the complete conversation under the same identity.

@@ -22,7 +22,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use walkdir::WalkDir;
 
 use super::models::{LoadedPart, MessageInfo, PartInfo, SessionInfo};
 use crate::connectors::sqlite_sync::{Row, RowExt, SqliteValue};
@@ -281,25 +280,27 @@ pub(super) fn load_messages_with_exclusions(
     session_msg_dir: &Path,
     part_dir: &Path,
     excluded_paths: &[PathBuf],
+    failures: &mut crate::connectors::checked_scan::ScanFailures,
 ) -> Result<Vec<NormalizedMessage>> {
     let mut pending: Vec<(Option<i64>, String, NormalizedMessage)> = Vec::new();
 
     // Find all message files for this session
-    let msg_files: Vec<PathBuf> = WalkDir::new(session_msg_dir)
-        .max_depth(1)
-        .into_iter()
-        .filter_entry(|e| !path_is_excluded(e.path(), excluded_paths))
-        .flatten()
-        .filter(|e| e.file_type().is_file())
-        .filter(|e| !path_is_excluded(e.path(), excluded_paths))
-        .filter(|e| {
-            e.path()
-                .extension()
-                .map(|ext| ext == "json")
-                .unwrap_or(false)
-        })
-        .map(|e| e.path().to_path_buf())
-        .collect();
+    let msg_files: Vec<PathBuf> = crate::connectors::checked_scan::checked_walk(
+        session_msg_dir,
+        1,
+        |path| path_is_excluded(path, excluded_paths),
+        failures,
+    )
+    .filter(|e| e.file_type().is_file())
+    .filter(|e| !path_is_excluded(e.path(), excluded_paths))
+    .filter(|e| {
+        e.path()
+            .extension()
+            .map(|ext| ext == "json")
+            .unwrap_or(false)
+    })
+    .map(|e| e.path().to_path_buf())
+    .collect();
 
     for msg_file in msg_files {
         // Cap the read (message JSONs embed full tool outputs) and strip a
@@ -327,12 +328,12 @@ pub(super) fn load_messages_with_exclusions(
         let msg_part_dir = part_dir.join(&msg_info.id);
 
         if msg_part_dir.exists() && !path_is_excluded(&msg_part_dir, excluded_paths) {
-            for entry in WalkDir::new(&msg_part_dir)
-                .max_depth(1)
-                .into_iter()
-                .filter_entry(|e| !path_is_excluded(e.path(), excluded_paths))
-                .flatten()
-            {
+            for entry in crate::connectors::checked_scan::checked_walk(
+                &msg_part_dir,
+                1,
+                |path| path_is_excluded(path, excluded_paths),
+                failures,
+            ) {
                 if !entry.file_type().is_file() || path_is_excluded(entry.path(), excluded_paths) {
                     continue;
                 }

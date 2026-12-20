@@ -5,7 +5,6 @@ use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
-use walkdir::WalkDir;
 
 use super::CursorConnector;
 use crate::connectors::jsonl::JsonlLines;
@@ -105,13 +104,19 @@ impl CursorConnector {
     }
 
     /// Resolve every primary Agent transcript reachable from a scan target.
-    fn agent_transcript_files(scan_target: &Path) -> Vec<PathBuf> {
+    fn agent_transcript_files_checked(
+        scan_target: &Path,
+        excluded_paths: &[PathBuf],
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
+    ) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        for entry in WalkDir::new(scan_target)
-            .min_depth(1)
-            .max_depth(8)
-            .into_iter()
-            .flatten()
+        for entry in crate::connectors::checked_scan::checked_walk(
+            scan_target,
+            8,
+            |path| path_is_excluded(path, excluded_paths),
+            failures,
+        )
+        .filter(|entry| entry.depth() >= 1)
         {
             if entry.file_type().is_file() && Self::is_primary_agent_transcript(entry.path()) {
                 out.push(entry.path().to_path_buf());
@@ -132,6 +137,7 @@ impl CursorConnector {
     pub(super) fn agent_transcript_inventory(
         ctx: &ScanContext,
         excluded_paths: &[PathBuf],
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
     ) -> Vec<(ScanRoot, PathBuf)> {
         let mut out = Vec::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -139,7 +145,7 @@ impl CursorConnector {
             if !root.path.exists() || path_is_excluded(&root.path, excluded_paths) {
                 continue;
             }
-            for transcript in Self::agent_transcript_files(&root.path) {
+            for transcript in Self::agent_transcript_files_checked(&root.path, excluded_paths, failures) {
                 if path_is_excluded(&transcript, excluded_paths) {
                     continue;
                 }
@@ -176,8 +182,9 @@ impl CursorConnector {
     fn agent_transcript_sources(
         ctx: &ScanContext,
         excluded_paths: &[PathBuf],
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
     ) -> Vec<(ScanRoot, PathBuf)> {
-        Self::agent_transcript_inventory(ctx, excluded_paths)
+        Self::agent_transcript_inventory(ctx, excluded_paths, failures)
             .into_iter()
             .filter(|(_, transcript)| {
                 Self::agent_transcript_is_fresh(transcript, ctx.since_ts, excluded_paths)
@@ -470,9 +477,10 @@ impl CursorConnector {
         ctx: &ScanContext,
         excluded_paths: &[PathBuf],
         out: &mut Vec<DiscoveredSourceFile>,
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
     ) {
         let mut seen_metadata = HashSet::new();
-        for (root, transcript) in Self::agent_transcript_sources(ctx, excluded_paths) {
+        for (root, transcript) in Self::agent_transcript_sources(ctx, excluded_paths, failures) {
             if let Some(path) = Self::agent_workspace_metadata_path(&transcript)
                 && path.is_file()
                 && !path_is_excluded(&path, excluded_paths)

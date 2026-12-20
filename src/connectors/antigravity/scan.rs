@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
-use walkdir::WalkDir;
 
 use super::parse::{detect_model, extract_workspace_from_records, record_to_message};
 use super::subagent::{SubagentDescriptor, subagent_descriptor_index, subagent_verdict};
@@ -243,7 +242,17 @@ impl AntigravityConnector {
     /// Resolve every `brain/<uuid>` conversation directory reachable from a scan
     /// target. The target may be the conversation directory itself, the `brain/`
     /// directory, or a base directory (`antigravity` or `antigravity-cli`).
+    #[cfg(test)]
     pub(super) fn conversation_dirs(scan_target: &Path) -> Vec<PathBuf> {
+        let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Antigravity");
+        Self::conversation_dirs_checked(scan_target, &[], &mut failures)
+    }
+
+    pub(super) fn conversation_dirs_checked(
+        scan_target: &Path,
+        excluded_paths: &[PathBuf],
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
+    ) -> Vec<PathBuf> {
         if Self::is_conversation_dir(scan_target) {
             return vec![scan_target.to_path_buf()];
         }
@@ -255,11 +264,13 @@ impl AntigravityConnector {
         // root one or two levels above (e.g. ~ or ~/.gemini, as remote mirrors
         // can produce) still finds it. The .system_generated/logs ancestry filter
         // below keeps correctness regardless of depth — the cap only bounds cost.
-        for entry in WalkDir::new(scan_target)
-            .min_depth(1)
-            .max_depth(8)
-            .into_iter()
-            .flatten()
+        for entry in crate::connectors::checked_scan::checked_walk(
+            scan_target,
+            8,
+            |path| path_is_excluded(path, excluded_paths),
+            failures,
+        )
+        .filter(|entry| entry.depth() >= 1)
         {
             let file_name = entry.file_name();
             if !entry.file_type().is_file()
@@ -518,6 +529,7 @@ pub(super) fn scan_antigravity_with_exclusions(
 ) -> Result<()> {
     let roots = AntigravityConnector::source_roots(ctx);
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Antigravity");
 
     for root in roots {
         if !root.path.exists() || path_is_excluded(&root.path, excluded_paths) {
@@ -526,7 +538,9 @@ pub(super) fn scan_antigravity_with_exclusions(
         // Built over the whole root regardless of since_ts, so a stale parent's
         // descriptor still classifies a fresh child on an incremental scan.
         let (descriptors, index_complete) = subagent_descriptor_index(&root.path, excluded_paths);
-        for conversation_dir in AntigravityConnector::conversation_dirs(&root.path) {
+        for conversation_dir in
+            AntigravityConnector::conversation_dirs_checked(&root.path, excluded_paths, &mut failures)
+        {
             if path_is_excluded(&conversation_dir, excluded_paths) {
                 continue;
             }
@@ -623,7 +637,7 @@ pub(super) fn scan_antigravity_with_exclusions(
         }
     }
 
-    Ok(())
+    failures.finish()
 }
 
 pub(super) fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
@@ -631,12 +645,18 @@ pub(super) fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSource
     let roots = AntigravityConnector::source_roots(ctx);
     let mut out = Vec::new();
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut failures =
+        crate::connectors::checked_scan::ScanFailures::sources("Antigravity discovery");
 
     for root in roots {
         if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
             continue;
         }
-        for conversation_dir in AntigravityConnector::conversation_dirs(&root.path) {
+        for conversation_dir in AntigravityConnector::conversation_dirs_checked(
+            &root.path,
+            &excluded_paths,
+            &mut failures,
+        ) {
             if path_is_excluded(&conversation_dir, &excluded_paths) {
                 continue;
             }
@@ -696,5 +716,6 @@ pub(super) fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSource
         }
     }
 
+    failures.finish()?;
     Ok(out)
 }

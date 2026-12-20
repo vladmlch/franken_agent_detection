@@ -71,6 +71,8 @@ mod acp_store;
 mod checked_scan;
 #[cfg(feature = "devin")]
 mod subagent_tree;
+#[cfg(feature = "devin")]
+mod tool_calls;
 
 /// Override for the Devin data location. Accepts the `sessions.db` file, the
 /// `cli` directory holding it, or the `devin` data root above that.
@@ -858,18 +860,13 @@ pub(crate) fn message_from_chat_message(
                 .into_iter()
                 .flatten()
             {
-                let name = call
-                    .get("name")
-                    .and_then(|n| n.as_str())
-                    .unwrap_or("unknown")
-                    .to_owned();
-                let arguments = call.get("arguments").cloned().map(bound_tool_arguments);
+                let (name, call_id, arguments) = tool_calls::extract_tool_call_fields(call);
                 call_lines.push(format!("[tool_call: {name}]"));
                 invocations.push(NormalizedInvocation {
                     kind: "tool".into(),
                     name,
                     raw_name: None,
-                    call_id: call.get("id").and_then(|id| id.as_str()).map(str::to_owned),
+                    call_id,
                     arguments,
                 });
             }

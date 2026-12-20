@@ -78,13 +78,15 @@ fn no_default_stores_child() {
     std::fs::create_dir_all(&state).unwrap();
     let allowed = ScanContext::local_default(state.clone(), None);
     let denied = allowed.clone().without_local_default_stores();
+    let mut seen = std::collections::HashSet::new();
     for (slug, factory) in get_connector_factories() {
+        seen.insert(slug);
         let connector = factory();
         assert!(connector.discover_source_files(&denied).unwrap().is_empty(), "{slug} discovered ambient files");
         assert!(connector.scan(&denied).unwrap().is_empty(), "{slug} scanned ambient files");
         // Positive controls make this a regression test even on hosts without
         // installed agents. ChatGPT has a default only on macOS.
-        if matches!(slug, "claude_code" | "codex" | "gemini" | "qwen" | "antigravity" | "qoder")
+        if matches!(slug, "claude" | "codex" | "gemini" | "qwen" | "antigravity" | "qoder")
             || (slug == "devin" && cfg!(feature = "devin"))
             || (slug == "opencode" && cfg!(feature = "opencode"))
             || (slug == "chatgpt" && cfg!(target_os = "macos"))
@@ -109,4 +111,10 @@ fn no_default_stores_child() {
             );
         }
     }
+    for expected in ["claude", "codex", "gemini", "qwen", "antigravity", "qoder", "devin"] {
+        assert!(seen.contains(expected), "expected connector factory {expected:?} to be tested");
+    }
+    assert_eq!(seen.contains("opencode"), cfg!(feature = "opencode"));
+    assert_eq!(seen.contains("chatgpt"), cfg!(feature = "chatgpt"));
+    assert_eq!(seen.contains("cursor"), cfg!(feature = "cursor"));
 }

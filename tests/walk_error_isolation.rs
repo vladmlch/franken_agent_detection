@@ -13,22 +13,27 @@ fn put(root: &Path, relative: &str, content: &str) {
 #[test]
 fn admitted_walk_errors_are_deferred_after_healthy_sources() {
     let cases = [
-        ("claude_code", ".claude/projects", "p/good.jsonl", "p/bad.jsonl",
+        ("claude", true, ".claude/projects", "p/good.jsonl", "p/bad.jsonl",
          r#"{"type":"user","message":{"role":"user","content":"Healthy"}}"#),
-        ("codex", ".codex", "sessions/rollout-good.jsonl", "sessions/rollout-bad.jsonl",
+        ("codex", true, ".codex", "sessions/rollout-good.jsonl", "sessions/rollout-bad.jsonl",
          r#"{"type":"response_item","payload":{"role":"user","content":"Healthy"}}"#),
-        ("gemini", ".gemini/tmp", "p/chats/session-good.json", "p/chats/session-bad.json",
+        ("gemini", true, ".gemini/tmp", "p/chats/session-good.json", "p/chats/session-bad.json",
          r#"{"sessionId":"good","messages":[{"type":"user","content":"Healthy"}]}"#),
-        ("qwen", ".qwen", "tmp/p/chats/session-good.json", "tmp/p/chats/session-bad.json",
+        ("qwen", true, ".qwen", "tmp/p/chats/session-good.json", "tmp/p/chats/session-bad.json",
          r#"{"sessionId":"good","messages":[{"type":"user","content":"Healthy"}]}"#),
-        ("chatgpt", "chatgpt", "conversations-test/good.json", "conversations-test/bad.json",
+        ("chatgpt", cfg!(feature = "chatgpt"), "chatgpt", "conversations-test/good.json", "conversations-test/bad.json",
          r#"{"id":"good","messages":[{"role":"user","content":"Healthy"}]}"#),
-        ("opencode", "opencode/storage", "session/p/good.json", "session/p/bad.json",
+        ("opencode", cfg!(feature = "opencode"), "opencode/storage", "session/p/good.json", "session/p/bad.json",
          r#"{"id":"good","title":"Healthy"}"#),
     ];
-    for (slug, relative_root, healthy, broken, content) in cases {
-        let Some((_, factory)) = get_connector_factories().into_iter().find(|(name, _)| *name == slug) else {
-            continue; // Optional connector feature is disabled.
+    let factories = get_connector_factories();
+    for (slug, expected_present, relative_root, healthy, broken, content) in cases {
+        let Some((_, factory)) = factories.iter().find(|(name, _)| *name == slug) else {
+            assert!(
+                !expected_present,
+                "expected connector factory {slug:?} to be registered"
+            );
+            continue;
         };
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join(relative_root);

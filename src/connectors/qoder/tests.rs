@@ -1048,6 +1048,7 @@ fn should_scan_targets_only_transcript_not_title_db_sidecars() {
 
 #[cfg(any(feature = "cursor", feature = "opencode", feature = "devin", feature = "qoder-sqlite"))]
 #[test]
+#[allow(clippy::too_many_lines)]
 fn checkpointed_title_store_tracks_absent_wal_and_journal_in_required_sidecars() {
     use crate::connectors::sqlite_sync::Connection;
 

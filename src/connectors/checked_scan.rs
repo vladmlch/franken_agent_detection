@@ -88,13 +88,10 @@ impl ScanFailures {
             path.display()
         );
         self.record_sample(path.display().to_string());
-        let should_replace = match &self.first_error {
-            None => true,
-            Some(existing) => {
-                existing.downcast_ref::<std::io::Error>().is_none()
-                    && error.downcast_ref::<std::io::Error>().is_some()
-            }
-        };
+        let should_replace = self.first_error.as_ref().is_none_or(|existing| {
+            existing.downcast_ref::<std::io::Error>().is_none()
+                && error.downcast_ref::<std::io::Error>().is_some()
+        });
         if should_replace {
             self.first_error = Some(error);
         }

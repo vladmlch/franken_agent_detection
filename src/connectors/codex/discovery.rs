@@ -187,19 +187,19 @@ impl CodexConnector {
         if !sessions.exists() {
             return out;
         }
-        for item in walkdir::WalkDir::new(&sessions)
-            .into_iter()
-            .filter_entry(|entry| {
-                !(entry.file_type().is_dir() && exclusions.excludes(entry.path()))
-            })
-        {
-            // Keep excluded segment files visible to `segments::group` so one
-            // excluded segment still withdraws the whole thread instead of
-            // leaving a partial conversation; skip symlink/walk checks for
-            // excluded paths so they never trigger deferred failures.
-            let excluded = item
-                .as_ref()
-                .is_ok_and(|entry| exclusions.excludes(entry.path()));
+        for item in walkdir::WalkDir::new(&sessions) {
+            // Do not prune excluded directories before `segments::group`: a
+            // multi-day paginated thread can have a continuation under an
+            // excluded date directory, and hiding that filename would emit a
+            // truncated partial thread instead of withdrawing the whole thread.
+            // Skip symlink/walk checks for excluded paths so they never trigger
+            // deferred failures.
+            let excluded = match &item {
+                Ok(entry) => exclusions.excludes(entry.path()),
+                Err(error) => error
+                    .path()
+                    .is_some_and(|path| exclusions.excludes(path)),
+            };
             let entry = if excluded {
                 match item {
                     Ok(entry) => entry,

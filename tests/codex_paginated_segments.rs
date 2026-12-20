@@ -906,3 +906,149 @@ fn excluding_one_segment_excludes_the_whole_thread() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn excluding_continuation_directory_excludes_the_whole_multi_day_thread() {
+    const CHILD_ROOT: &str = "FAD_CODEX_DIR_EXCLUSION_ROOT";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = PathBuf::from(root);
+        let convs = scan(&ctx_at(&root, None));
+        let thread_ids: Vec<_> = convs
+            .iter()
+            .filter_map(|conv| conv.external_id.as_deref())
+            .collect();
+        assert_eq!(
+            thread_ids,
+            vec![format!("2026/11/12/rollout-{TS0}-{OTHER}").as_str()],
+            "excluding 2026/11/13 must withdraw the whole multi-day thread while keeping unrelated threads: {convs:?}"
+        );
+        let discovered = CodexConnector::new()
+            .discover_source_files(&ctx_at(&root, None))
+            .unwrap();
+        assert_eq!(discovered.len(), 1, "discovery agrees with scan: {discovered:?}");
+        assert!(
+            discovered[0].source_path.ends_with(format!("rollout-{TS0}-{OTHER}.jsonl")),
+            "unexpected discovered path: {:?}",
+            discovered[0].source_path
+        );
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let cwd = fixture.workspace();
+    fixture.write(
+        &format!("2026/11/12/{}", original_name(TS0)),
+        &turn(
+            &cwd,
+            "2026-11-12T21:40:18Z",
+            "2026-11-12T21:40:20Z",
+            "2026-11-12T21:41:00Z",
+            "day-one",
+        ),
+    );
+    fixture.write(
+        &format!("2026/11/12/rollout-{TS0}-{OTHER}.jsonl"),
+        &turn(
+            &cwd,
+            "2026-11-12T21:45:00Z",
+            "2026-11-12T21:45:05Z",
+            "2026-11-12T21:45:30Z",
+            "unrelated",
+        ),
+    );
+    let excluded_day = fixture.sessions().join("2026/11/13");
+    fixture.write(
+        &format!("2026/11/13/{}", continuation_name("2026-11-13T00-10-00", B1)),
+        &turn(
+            &cwd,
+            "2026-11-13T00:10:00Z",
+            "2026-11-13T00:10:05Z",
+            "2026-11-13T00:10:30Z",
+            "day-two",
+        ),
+    );
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "excluding_continuation_directory_excludes_the_whole_multi_day_thread",
+            "--nocapture",
+        ])
+        .env(CHILD_ROOT, fixture.root())
+        .env("CASS_EXCLUDE_PATHS", excluded_day.to_str().unwrap())
+        .output()
+        .expect("run the isolated directory exclusion child");
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_excluded_directory_does_not_record_walk_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD_ROOT: &str = "FAD_CODEX_EXCLUDED_WALK_ERR_ROOT";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = PathBuf::from(root);
+        let convs = scan(&ctx_at(&root, None));
+        assert_eq!(convs.len(), 1);
+        assert!(
+            convs[0]
+                .external_id
+                .as_deref()
+                .is_some_and(|id| id.contains(OTHER))
+        );
+        let discovered = CodexConnector::new()
+            .discover_source_files(&ctx_at(&root, None))
+            .unwrap();
+        assert_eq!(discovered.len(), 1);
+        return;
+    }
+
+    struct RestorePermissions(PathBuf);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let fixture = Fixture::new();
+    let cwd = fixture.workspace();
+    fixture.write(
+        &format!("2026/11/12/rollout-{TS0}-{OTHER}.jsonl"),
+        &turn(
+            &cwd,
+            "2026-11-12T21:45:00Z",
+            "2026-11-12T21:45:05Z",
+            "2026-11-12T21:45:30Z",
+            "healthy",
+        ),
+    );
+    let excluded_day = fixture.sessions().join("2026/11/13");
+    fs::create_dir_all(&excluded_day).unwrap();
+    fs::set_permissions(&excluded_day, fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = RestorePermissions(excluded_day.clone());
+    if fs::read_dir(&excluded_day).is_ok() {
+        return;
+    }
+
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "unreadable_excluded_directory_does_not_record_walk_failure",
+            "--nocapture",
+        ])
+        .env(CHILD_ROOT, fixture.root())
+        .env("CASS_EXCLUDE_PATHS", excluded_day.to_str().unwrap())
+        .output()
+        .expect("run the isolated excluded walk error child");
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -25,6 +25,44 @@ pub(super) fn make_test_claude_dir(base: &std::path::Path) -> PathBuf {
 // =========================================================================
 
 #[test]
+fn blank_assistant_usage_is_retained_without_emitting_zero_usage_turns() {
+    use super::parse::{ClaudeFlavor, parse_claude_records};
+    use crate::connectors::token_extraction::extract_claude_code_tokens;
+
+    let records = [
+        json!({"type":"user","message":{"role":"user","content":"go"}}),
+        json!({"type":"assistant","requestId":"keep","message":{
+            "role":"assistant","content":[{"type":"redacted_thinking","data":"synthetic"}],
+            "usage":{"input_tokens":120,"output_tokens":35}
+        }}),
+        json!({"type":"assistant","requestId":"drop","message":{
+            "role":"assistant","content":[],"usage":{"input_tokens":0,"output_tokens":0}
+        }}),
+    ].map(|record| record.to_string()).join("\n");
+    let parsed = parse_claude_records(
+        std::io::Cursor::new(records.clone()), std::path::Path::new("usage.jsonl"), ClaudeFlavor::Claude,
+    ).unwrap().unwrap();
+    assert_eq!(parsed.messages.len(), 2);
+    let message = &parsed.messages[1];
+    assert_eq!(message.role, "assistant");
+    assert!(message.content.is_empty());
+    assert_eq!(message.extra["requestId"], "keep");
+    let usage = extract_claude_code_tokens(&message.extra);
+    assert_eq!(usage.input_tokens, Some(120));
+    assert_eq!(usage.output_tokens, Some(35));
+
+    let qoder_parsed = parse_claude_records(
+        std::io::Cursor::new(records), std::path::Path::new("usage.jsonl"), ClaudeFlavor::Qoder,
+    ).unwrap().unwrap();
+    assert_eq!(
+        qoder_parsed.messages.len(),
+        1,
+        "Qoder flavor must not retain contentless usage-only assistant turns"
+    );
+    assert_eq!(qoder_parsed.messages[0].role, "user");
+}
+
+#[test]
 fn new_creates_connector() {
     let connector = ClaudeCodeConnector::new();
     let _ = connector;

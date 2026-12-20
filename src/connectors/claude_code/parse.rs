@@ -367,7 +367,13 @@ pub fn parse_claude_records<R: BufRead>(
             }
         }
 
-        if content_str.trim().is_empty() {
+        // Only Claude Code runs `ClaudeReplyUsageDedup` in downstream hosts;
+        // retaining empty usage-only chunks for Qoder risks double-counting.
+        if content_str.trim().is_empty()
+            && !(flavor == ClaudeFlavor::Claude
+                && role == "assistant"
+                && has_nonzero_message_usage(&val))
+        {
             continue;
         }
 
@@ -470,4 +476,20 @@ pub fn parse_claude_records<R: BufRead>(
         ended_at,
         metadata,
     }))
+}
+
+fn has_nonzero_message_usage(value: &Value) -> bool {
+    let Some(usage) = value.pointer("/message/usage") else {
+        return false;
+    };
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+    ]
+    .into_iter()
+    .any(|key| usage.get(key).and_then(Value::as_i64).is_some_and(|count| count > 0))
 }

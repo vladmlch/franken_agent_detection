@@ -517,6 +517,117 @@ fn strict_in_place_open_handles_uri_special_characters_in_the_path() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn snapshot_directories_are_owner_only_on_unix() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let snapshot = fresh_snapshot_dir().unwrap();
+    assert!(
+        snapshot
+            .dir
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("fad-sqlite-snapshot-")),
+        "the fixture must exercise the real snapshot directory name"
+    );
+    let mode = std::fs::metadata(&snapshot.dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700, "snapshot dirs must be owner-only on Unix");
+    drop(snapshot);
+    assert!(leaked_snapshot_dirs().is_empty());
+}
+
+/// A symlinked main database belongs to the SQLite container at its target:
+/// C SQLite locates `-wal` and `-shm` beside the target, not beside the
+/// symlink. The strict open must therefore see the target's coherent WAL
+/// sidecars, and the snapshot fallback must copy the target's `-wal` frames.
+#[cfg(unix)]
+#[serial]
+#[test]
+fn cross_directory_symlinked_db_uses_target_wal_and_shm_sidecars() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let real_dir = dir.path().join("real");
+    let alias_dir = dir.path().join("alias");
+    std::fs::create_dir(&real_dir).unwrap();
+    std::fs::create_dir(&alias_dir).unwrap();
+    let real_db = wal_mode_store(&real_dir);
+    {
+        let conn = Connection::open(real_db.to_string_lossy().as_ref()).unwrap();
+        conn.execute("INSERT INTO t VALUES (42);").unwrap();
+        conn.set_no_ckpt_on_close(true).unwrap();
+    }
+    let alias_db = alias_dir.join("store-link.db");
+    symlink(&real_db, &alias_db).unwrap();
+
+    let conn = open_read_only_with_snapshot_fallback(alias_db.to_string_lossy().as_ref())
+        .unwrap_or_else(|error| panic!("strict open through symlink failed: {error:?}"));
+    assert!(
+        !conn.used_snapshot_fallback(),
+        "coherent target `-wal`/`-shm` must support the strict in-place open"
+    );
+    let values: Vec<i64> = conn
+        .query_map_collect("SELECT v FROM t ORDER BY v", &[], |row| row.get_typed(0))
+        .unwrap();
+    assert_eq!(values, vec![7, 42]);
+    drop(conn);
+
+    // Force the snapshot fallback and prove the copy includes committed WAL
+    // frames that live only beside the canonical target database.
+    std::fs::remove_file(sidecar(&real_db, "-shm")).unwrap();
+    let conn = open_read_only_with_snapshot_fallback(alias_db.to_string_lossy().as_ref())
+        .unwrap_or_else(|error| panic!("snapshot open through symlink failed: {error:?}"));
+    assert!(conn.used_snapshot_fallback());
+    let values: Vec<i64> = conn
+        .query_map_collect("SELECT v FROM t ORDER BY v", &[], |row| row.get_typed(0))
+        .unwrap();
+    assert_eq!(
+        values,
+        vec![7, 42],
+        "snapshot copy must include the target directory's uncheckpointed `-wal`"
+    );
+    drop(conn);
+
+    assert!(
+        !sidecar(&alias_db, "-wal").exists()
+            && !sidecar(&alias_db, "-shm").exists()
+            && !sidecar(&alias_db, "-journal").exists(),
+        "no sidecar may be created or read beside the symlink"
+    );
+    assert!(leaked_snapshot_dirs().is_empty());
+}
+
+/// A live rollback journal beside the canonical target must also be seen
+/// when the main database is reached through a cross-directory symlink.
+#[cfg(unix)]
+#[test]
+fn cross_directory_symlinked_db_uses_target_journal_sidecar() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let real_dir = dir.path().join("real");
+    let alias_dir = dir.path().join("alias");
+    std::fs::create_dir(&real_dir).unwrap();
+    std::fs::create_dir(&alias_dir).unwrap();
+    let real_db = zero_table_store(&real_dir, "store.db");
+    std::fs::write(sidecar(&real_db, "-journal"), b"\xd9live journal").unwrap();
+    let alias_db = alias_dir.join("store-link.db");
+    symlink(&real_db, &alias_db).unwrap();
+
+    let Err(error) = open_external_strict_in_place(&alias_db) else {
+        panic!("a live target-directory journal must refuse the strict open");
+    };
+    assert!(matches!(error, SqliteError::BusyRecovery));
+    assert!(
+        !store_is_provably_empty(&alias_db),
+        "the target-directory journal must defeat the empty-store proof"
+    );
+}
+
 // cass F18 (2026-11-09): the snapshot-copy budget — size cap and
 // free-space floor. `open_snapshot_copy` takes its budget as a
 // parameter: production fills it from the real filesystem, tests
@@ -1320,6 +1431,62 @@ fn container_header_probe_detects_inode_replacement_with_identical_bytes_and_mti
     assert_eq!(after.db_mtime_sec, before.db_mtime_sec);
     assert_eq!(after.change_counter, before.change_counter);
     assert!(after.has_material_change_since(&before));
+}
+
+#[cfg(unix)]
+#[test]
+fn container_header_probe_resolves_main_db_symlink_but_rejects_wal_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let real_dir = dir.path().join("real");
+    let alias_dir = dir.path().join("alias");
+    std::fs::create_dir(&real_dir).unwrap();
+    std::fs::create_dir(&alias_dir).unwrap();
+    let real_db = real_dir.join("store.db");
+    let conn = Connection::open(real_db.to_string_lossy().as_ref()).unwrap();
+    conn.execute_batch("CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (1);")
+        .unwrap();
+    drop(conn);
+    let alias_db = alias_dir.join("store-link.db");
+    symlink(&real_db, &alias_db).unwrap();
+
+    let wal = sidecar(&real_db, "-wal");
+    let framed = make_wal_bytes(
+        SQLITE_WAL_MAGIC_LE,
+        SQLITE_WAL_FORMAT_VERSION,
+        7,
+        11,
+        13,
+        128,
+    );
+    std::fs::write(&wal, &framed).unwrap();
+    let state = stat_sqlite_container_header(&alias_db).unwrap().unwrap();
+    assert!(
+        state.wal_present,
+        "the probe must find the `-wal` beside the canonical target db"
+    );
+    assert_eq!(state.wal_ckpt_seq, 7);
+    assert_eq!(state.wal_salt_1, 11);
+    assert_eq!(state.wal_salt_2, 13);
+
+    std::fs::remove_file(&wal).unwrap();
+    let symlink_target = dir.path().join("wal-target");
+    std::fs::write(&symlink_target, &framed).unwrap();
+    symlink(&symlink_target, &wal).unwrap();
+    assert_eq!(
+        stat_sqlite_container_header(&alias_db).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData,
+        "a valid `-wal` symlink must fail closed rather than be followed"
+    );
+
+    std::fs::remove_file(&wal).unwrap();
+    symlink(dir.path().join("missing-wal-target"), &wal).unwrap();
+    assert_eq!(
+        stat_sqlite_container_header(&alias_db).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData,
+        "a dangling `-wal` symlink must fail closed rather than look absent"
+    );
 }
 
 #[test]

@@ -263,33 +263,57 @@ fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+/// Resolve the canonical path of the main SQLite container before locating
+/// its sidecars.
+///
+/// C SQLite's Unix full-pathname resolution follows a symlinked database
+/// path and then looks for `-wal`, `-shm`, and `-journal` beside the target,
+/// not beside the symlink. `read_only_uri` already canonicalizes for the same
+/// reason. If canonicalization fails (for example because the file vanished),
+/// keep the caller's path so the subsequent probe reports the original io
+/// error instead of inventing a different one.
+fn canonical_container_path(db_path: &Path) -> PathBuf {
+    std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf())
+}
+
+/// Path of a sidecar owned by the canonical main SQLite container. The
+/// sidecar path itself is never resolved: callers inspect it with
+/// `symlink_metadata` and reject symlinked or otherwise non-regular sidecars.
+fn container_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    sidecar_path(&canonical_container_path(db_path), suffix)
+}
+
 /// Inspect a SQLite sidecar path without following symlinks.
 ///
 /// Returns `Ok(None)` only when the entry is absent (`NotFound`),
 /// `Ok(Some(meta))` when any filesystem object exists (including symlinks),
 /// and `Err` for any other metadata error.
-fn sidecar_symlink_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, SqliteError> {
+fn sidecar_symlink_metadata_io(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error),
     }
 }
 
 /// Inspect a sidecar path without following symlinks, failing closed if the
 /// entry is a symlink (including dangling symlinks) or any non-regular object.
-fn regular_sidecar_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, SqliteError> {
-    let Some(meta) = sidecar_symlink_metadata(path)? else {
+fn regular_sidecar_metadata_io(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    let Some(meta) = sidecar_symlink_metadata_io(path)? else {
         return Ok(None);
     };
     if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("SQLite sidecar is not a regular file: {}", path.display()),
-        )
-        .into());
+        ));
     }
     Ok(Some(meta))
+}
+
+/// [`regular_sidecar_metadata_io`] in this facade's error type.
+fn regular_sidecar_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, SqliteError> {
+    regular_sidecar_metadata_io(path).map_err(SqliteError::from)
 }
 
 /// Size + mtime of one store file, to detect an app writing while we copy.
@@ -324,6 +348,26 @@ fn sidecar_stable_stamp(path: &Path) -> Result<Option<StableStamp>, SqliteError>
     }))
 }
 
+/// Create one private snapshot directory. On Unix the mode is owner-only
+/// (FAD-054); the explicit chmod closes the restrictive-umask gap because
+/// mkdir mode bits are always masked by the process umask.
+fn create_snapshot_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+        if let Err(error) =
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        {
+            let _ = std::fs::remove_dir_all(dir);
+            return Err(error);
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(dir)
+}
+
 /// Create a fresh private directory for one store snapshot copy.
 fn fresh_snapshot_dir() -> Result<SnapshotDir, SqliteError> {
     let base = std::env::temp_dir();
@@ -334,7 +378,7 @@ fn fresh_snapshot_dir() -> Result<SnapshotDir, SqliteError> {
             std::process::id(),
             sequence
         ));
-        match std::fs::create_dir(&dir) {
+        match create_snapshot_dir(&dir) {
             Ok(()) => {
                 #[cfg(test)]
                 TEST_CREATED_SNAPSHOT_DIRS.with(|created| created.borrow_mut().push(dir.clone()));
@@ -383,7 +427,7 @@ fn temp_dir_available_bytes() -> Result<u64, SqliteError> {
 /// here — the strict open re-checks and reports the read error itself.
 fn journal_sidecar_is_active(db_path: &Path) -> bool {
     use std::io::Read as _;
-    let journal_path = sidecar_path(db_path, "-journal");
+    let journal_path = container_sidecar_path(db_path, "-journal");
     let meta = match std::fs::symlink_metadata(&journal_path) {
         Ok(meta) => meta,
         Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
@@ -438,16 +482,17 @@ fn clear_copy_readonly(dst: &Path) -> Result<(), SqliteError> {
 /// scan error and no copy at all. The user's files are never touched either
 /// way.
 fn open_snapshot_copy(db_path: &Path, budget: &SnapshotBudget) -> Result<Connection, SqliteError> {
-    let file_name = db_path.file_name().ok_or_else(|| {
+    let container_path = canonical_container_path(db_path);
+    let file_name = container_path.file_name().ok_or_else(|| {
         SqliteError::Internal(format!(
             "cannot snapshot a non-file SQLite path: {}",
             db_path.display()
         ))
     })?;
-    let wal_path = sidecar_path(db_path, "-wal");
-    let journal_path = sidecar_path(db_path, "-journal");
+    let wal_path = sidecar_path(&container_path, "-wal");
+    let journal_path = sidecar_path(&container_path, "-journal");
     for attempt in 0..2 {
-        let before_db = stable_stamp(db_path)?;
+        let before_db = stable_stamp(&container_path)?;
         let before_wal = sidecar_stable_stamp(&wal_path)?;
         let before_journal = sidecar_stable_stamp(&journal_path)?;
         let Some(before_db) = before_db else {
@@ -496,7 +541,7 @@ fn open_snapshot_copy(db_path: &Path, budget: &SnapshotBudget) -> Result<Connect
         }
         let snapshot = fresh_snapshot_dir()?;
         let copy_db = snapshot.dir.join(file_name);
-        std::fs::copy(db_path, &copy_db)?;
+        std::fs::copy(&container_path, &copy_db)?;
         clear_copy_readonly(&copy_db)?;
         if regular_sidecar_metadata(&wal_path)?.is_some() {
             let copy_wal = sidecar_path(&copy_db, "-wal");
@@ -508,7 +553,7 @@ fn open_snapshot_copy(db_path: &Path, budget: &SnapshotBudget) -> Result<Connect
             std::fs::copy(&journal_path, &copy_journal)?;
             clear_copy_readonly(&copy_journal)?;
         }
-        let stable = stable_stamp(db_path)?.is_some_and(|after| after == before_db)
+        let stable = stable_stamp(&container_path)?.is_some_and(|after| after == before_db)
             && sidecar_stable_stamp(&wal_path)? == before_wal
             && sidecar_stable_stamp(&journal_path)? == before_journal;
         if !stable {
@@ -938,7 +983,10 @@ fn open_wal_in_place(
 pub fn open_external_strict_in_place(db_path: &Path) -> Result<Connection, SqliteError> {
     use std::io::Read as _;
 
-    let meta = std::fs::metadata(db_path)?;
+    // Resolve the main db once so header, sidecar, and open decisions all
+    // use the same container C SQLite would resolve through unixFullPathname.
+    let container_path = canonical_container_path(db_path);
+    let meta = std::fs::metadata(&container_path)?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -957,7 +1005,7 @@ pub fn open_external_strict_in_place(db_path: &Path) -> Result<Connection, Sqlit
         .into());
     }
     let mut header = [0_u8; SQLITE_HEADER_PROBE_SIZE];
-    std::fs::File::open(db_path)?.read_exact(&mut header)?;
+    std::fs::File::open(&container_path)?.read_exact(&mut header)?;
     if header[..16] != SQLITE_HEADER_MAGIC {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -973,7 +1021,7 @@ pub fn open_external_strict_in_place(db_path: &Path) -> Result<Connection, Sqlit
     // open must not perform: the snapshot copy will roll it back privately.
     // Inspect with `symlink_metadata` so dangling symlinks or non-regular
     // sidecars fail closed instead of looking absent.
-    let journal_path = sidecar_path(db_path, "-journal");
+    let journal_path = sidecar_path(&container_path, "-journal");
     if let Some(journal_meta) = regular_sidecar_metadata(&journal_path)?
         && journal_meta.len() > 0
     {
@@ -986,8 +1034,8 @@ pub fn open_external_strict_in_place(db_path: &Path) -> Result<Connection, Sqlit
     }
 
     let is_wal_header = header[18] == 2 || header[19] == 2;
-    let wal_path = sidecar_path(db_path, "-wal");
-    let shm_path = sidecar_path(db_path, "-shm");
+    let wal_path = sidecar_path(&container_path, "-wal");
+    let shm_path = sidecar_path(&container_path, "-shm");
     let wal_exists = regular_sidecar_metadata(&wal_path)?.is_some();
     let shm_exists = regular_sidecar_metadata(&shm_path)?.is_some();
 
@@ -995,7 +1043,7 @@ pub fn open_external_strict_in_place(db_path: &Path) -> Result<Connection, Sqlit
     // read-only open cannot create `-wal` / `-shm`.
     if !is_wal_header && !wal_exists && !shm_exists {
         let inner = rusqlite::Connection::open_with_flags(
-            db_path,
+            &container_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         return Ok(Connection {
@@ -1006,7 +1054,7 @@ pub fn open_external_strict_in_place(db_path: &Path) -> Result<Connection, Sqlit
 
     #[cfg(unix)]
     if wal_exists && shm_exists {
-        return open_wal_in_place(db_path, &wal_path, &shm_path);
+        return open_wal_in_place(&container_path, &wal_path, &shm_path);
     }
     #[cfg(not(unix))]
     let _ = (wal_exists, shm_exists);
@@ -1099,10 +1147,11 @@ pub fn store_is_provably_empty(db_path: &Path) -> bool {
     let main_is_zero_bytes =
         std::fs::metadata(db_path).is_ok_and(|meta| meta.is_file() && meta.len() == 0);
     if main_is_zero_bytes {
-        let wal_has_content = match std::fs::symlink_metadata(sidecar_path(db_path, "-wal")) {
-            Ok(meta) => !meta.is_file() || meta.len() > 0,
-            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-        };
+        let wal_has_content =
+            match std::fs::symlink_metadata(container_sidecar_path(db_path, "-wal")) {
+                Ok(meta) => !meta.is_file() || meta.len() > 0,
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            };
         return !wal_has_content && !journal_sidecar_is_active(db_path);
     }
 
@@ -1130,14 +1179,15 @@ pub fn store_is_provably_empty(db_path: &Path) -> bool {
 fn provably_empty_page1_without_wal(db_path: &Path) -> bool {
     use std::io::Read as _;
 
-    let wal_clear = match std::fs::symlink_metadata(sidecar_path(db_path, "-wal")) {
+    let wal_clear = match std::fs::symlink_metadata(container_sidecar_path(db_path, "-wal")) {
         Ok(meta) => meta.is_file() && meta.len() == 0,
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     };
     if !wal_clear || journal_sidecar_is_active(db_path) {
         return false;
     }
-    let journal_clear = match std::fs::symlink_metadata(sidecar_path(db_path, "-journal")) {
+    let journal_clear = match std::fs::symlink_metadata(container_sidecar_path(db_path, "-journal"))
+    {
         Ok(meta) => meta.is_file(),
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     };
@@ -1302,20 +1352,9 @@ struct WalHeaderProbe {
 fn probe_wal_header(wal_path: &Path) -> std::io::Result<Option<WalHeaderProbe>> {
     use std::io::Read as _;
 
-    let meta = match std::fs::metadata(wal_path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(meta) = regular_sidecar_metadata_io(wal_path)? else {
+        return Ok(None);
     };
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "SQLite WAL sidecar is not a regular file: {}",
-                wal_path.display()
-            ),
-        ));
-    }
     if meta.len() <= SQLITE_WAL_HEADER_SIZE as u64 {
         // Absent, 0-byte, or 32-byte frameless WAL header (created by read-only
         // clients without any committed frames): treat as absent and ignore mtime.
@@ -1391,7 +1430,8 @@ pub fn stat_sqlite_container_header(
 ) -> std::io::Result<Option<SqliteContainerHeaderState>> {
     use std::io::Read as _;
 
-    let mut file = match std::fs::File::open(db_path) {
+    let container_path = canonical_container_path(db_path);
+    let mut file = match std::fs::File::open(&container_path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -1431,7 +1471,7 @@ pub fn stat_sqlite_container_header(
             (false, 0, 0, 0)
         };
 
-    let wal_path = sidecar_path(db_path, "-wal");
+    let wal_path = sidecar_path(&container_path, "-wal");
     let wal_probe = probe_wal_header(&wal_path)?;
 
     Ok(Some(SqliteContainerHeaderState {

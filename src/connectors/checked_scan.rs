@@ -24,7 +24,7 @@ use crate::types::NormalizedConversation;
 /// empty store that scans to `Ok` with no sessions (one debug line) instead
 /// of reaching the connector's read — the same skip
 /// [`collect_databases_checked`] applies before invoking `load`.
-#[cfg(feature = "_sqlite-sync")]
+#[cfg(any(feature = "cursor", feature = "opencode", feature = "devin"))]
 pub fn skip_provably_empty_store(connector: &str, path: &Path) -> bool {
     if sqlite_sync::store_is_provably_empty(path) {
         tracing::debug!(

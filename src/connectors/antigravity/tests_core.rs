@@ -640,6 +640,35 @@ fn media_references_are_kept_in_extras() {
 }
 
 #[test]
+fn media_only_generic_result_keeps_media_and_raw_record() {
+    for raw_content in ["", "   "] {
+        let rec = serde_json::json!({
+            "source": "MODEL", "type": "GENERIC", "status": "DONE",
+            "content": raw_content, "step_index": 7,
+            "media": [{"mime_type": "image/png", "uri": "synthetic-render.png"}]
+        });
+        let msg = record_to_message(&rec).expect("media-only result must survive");
+        assert_eq!(msg.role, "tool");
+        assert_eq!(msg.content, "");
+        assert!(msg.invocations.is_empty());
+        assert_eq!(msg.extra["media"], rec["media"]);
+        assert_eq!(msg.extra["agy_raw"], rec);
+    }
+}
+
+#[test]
+fn empty_generic_result_still_requires_error_or_media() {
+    let mut rec = serde_json::json!({
+        "source": "MODEL", "type": "GENERIC", "content": "", "media": []
+    });
+    assert!(record_to_message(&rec).is_none());
+    rec["error"] = serde_json::json!("tool failed");
+    let msg = record_to_message(&rec).expect("error-only result must survive");
+    assert_eq!(msg.content, "tool failed");
+    assert_eq!(msg.extra["error"], "tool failed");
+}
+
+#[test]
 fn media_only_user_input_is_emitted_not_dropped() {
     // Native renders attachment turns whose <USER_REQUEST> body is empty;
     // the record must emit a user message carrying the media refs instead

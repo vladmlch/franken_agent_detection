@@ -334,10 +334,14 @@ fn temp_dir_available_bytes() -> Result<u64, SqliteError> {
 fn journal_sidecar_is_active(db_path: &Path) -> bool {
     use std::io::Read as _;
     let journal_path = sidecar_path(db_path, "-journal");
-    let Ok(meta) = std::fs::metadata(&journal_path) else {
-        return false;
+    let meta = match std::fs::symlink_metadata(&journal_path) {
+        Ok(meta) => meta,
+        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
     };
-    if !meta.is_file() || meta.len() == 0 {
+    if !meta.is_file() {
+        return true;
+    }
+    if meta.len() == 0 {
         return false;
     }
     let mut first = [0_u8; 1];
@@ -1041,7 +1045,7 @@ pub fn store_is_provably_empty(db_path: &Path) -> bool {
     let main_is_zero_bytes =
         std::fs::metadata(db_path).is_ok_and(|meta| meta.is_file() && meta.len() == 0);
     if main_is_zero_bytes {
-        let wal_has_content = match std::fs::metadata(sidecar_path(db_path, "-wal")) {
+        let wal_has_content = match std::fs::symlink_metadata(sidecar_path(db_path, "-wal")) {
             Ok(meta) => !meta.is_file() || meta.len() > 0,
             Err(error) => error.kind() != std::io::ErrorKind::NotFound,
         };
@@ -1072,14 +1076,14 @@ pub fn store_is_provably_empty(db_path: &Path) -> bool {
 fn provably_empty_page1_without_wal(db_path: &Path) -> bool {
     use std::io::Read as _;
 
-    let wal_clear = match std::fs::metadata(sidecar_path(db_path, "-wal")) {
+    let wal_clear = match std::fs::symlink_metadata(sidecar_path(db_path, "-wal")) {
         Ok(meta) => meta.is_file() && meta.len() == 0,
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     };
     if !wal_clear || journal_sidecar_is_active(db_path) {
         return false;
     }
-    let journal_clear = match std::fs::metadata(sidecar_path(db_path, "-journal")) {
+    let journal_clear = match std::fs::symlink_metadata(sidecar_path(db_path, "-journal")) {
         Ok(meta) => meta.is_file(),
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     };

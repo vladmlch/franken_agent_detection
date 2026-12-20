@@ -776,6 +776,25 @@ fn scan_finds_sqlite_db_when_data_dir_is_db_parent() {
 /// ctx.data_dir-as-parent candidate if one is present.
 #[test]
 fn scan_finds_sqlite_db_via_data_dir_even_with_explicit_scan_roots() {
+    const CHILD_DIR: &str = "FAD_OPENCODE_DATA_DIR_ROOT";
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let dir = PathBuf::from(dir);
+        let connector = OpenCodeConnector::new();
+        let ctx = ScanContext::with_roots(
+            dir.clone(),
+            vec![ScanRoot::local(dir.join("unrelated-root"))],
+            None,
+        );
+        let convs = connector.scan(&ctx).unwrap();
+        assert_eq!(
+            convs.len(),
+            1,
+            "explicit local scan_roots with ambient stores allowed must still check ctx.data_dir for opencode.db"
+        );
+        assert_eq!(convs[0].external_id.as_deref(), Some("sess-roots"));
+        return;
+    }
+
     let dir = TempDir::new().unwrap();
     let db_path = create_test_sqlite_db(dir.path());
     let conn = open_test_connection(&db_path);
@@ -808,21 +827,24 @@ fn scan_finds_sqlite_db_via_data_dir_even_with_explicit_scan_roots() {
         ],
     )
     .unwrap();
+    drop(conn);
 
-    let connector = OpenCodeConnector::new();
-    let ctx = ScanContext::with_roots(
-        dir.path().to_path_buf(),
-        vec![ScanRoot::local(dir.path().join("unrelated-root"))],
-        None,
-    )
-    .without_local_default_stores();
-    let convs = connector.scan(&ctx).unwrap();
-    assert_eq!(
-        convs.len(),
-        1,
-        "explicit local scan_roots must still check ctx.data_dir for opencode.db"
-    );
-    assert_eq!(convs[0].external_id.as_deref(), Some("sess-roots"));
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "connectors::opencode::tests_sqlite_core::scan_finds_sqlite_db_via_data_dir_even_with_explicit_scan_roots",
+            "--nocapture",
+        ])
+        .env(CHILD_DIR, dir.path())
+        .env("HOME", dir.path().join("empty-home"))
+        .env("XDG_DATA_HOME", dir.path().join("empty-data"))
+        .env("XDG_CONFIG_HOME", dir.path().join("empty-config"))
+        .env_remove("OPENCODE_SQLITE_DB")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
 }
 
 #[test]
@@ -878,6 +900,22 @@ fn scan_finds_sqlite_db_with_explicit_config_root() {
 /// `/path/to/opencode.db/opencode.db`).
 #[test]
 fn scan_accepts_data_dir_as_direct_db_file() {
+    const CHILD_DB: &str = "FAD_OPENCODE_DIRECT_DB_PATH";
+    if let Some(db_path) = std::env::var_os(CHILD_DB) {
+        let db_path = PathBuf::from(db_path);
+        let dir = db_path.parent().unwrap();
+        let connector = OpenCodeConnector::new();
+        let ctx = ScanContext::with_roots(
+            db_path.clone(),
+            vec![ScanRoot::local(dir.join("unrelated-root"))],
+            None,
+        );
+        let convs = connector.scan(&ctx).unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].external_id.as_deref(), Some("sess-direct"));
+        return;
+    }
+
     let dir = TempDir::new().unwrap();
     let db_path = create_test_sqlite_db(dir.path());
     let conn = open_test_connection(&db_path);
@@ -910,19 +948,24 @@ fn scan_accepts_data_dir_as_direct_db_file() {
         ],
     )
     .unwrap();
+    drop(conn);
 
-    let connector = OpenCodeConnector::new();
-    // Pass the db file itself as data_dir; keep ambient defaults disabled so
-    // the machine's real store stays out of the scan.
-    let ctx = ScanContext::with_roots(
-        db_path.clone(),
-        vec![ScanRoot::local(dir.path().join("unrelated-root"))],
-        None,
-    )
-    .without_local_default_stores();
-    let convs = connector.scan(&ctx).unwrap();
-    assert_eq!(convs.len(), 1);
-    assert_eq!(convs[0].external_id.as_deref(), Some("sess-direct"));
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "connectors::opencode::tests_sqlite_core::scan_accepts_data_dir_as_direct_db_file",
+            "--nocapture",
+        ])
+        .env(CHILD_DB, &db_path)
+        .env("HOME", dir.path().join("empty-home"))
+        .env("XDG_DATA_HOME", dir.path().join("empty-data"))
+        .env("XDG_CONFIG_HOME", dir.path().join("empty-config"))
+        .env_remove("OPENCODE_SQLITE_DB")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
 }
 
 /// Regression: a nonexistent `.db` path passed as `ctx.data_dir`
@@ -1168,5 +1211,96 @@ fn remote_scan_root_ignores_local_data_dir_db_and_storage() {
             assert!(connector.discover_source_files(&ctx).unwrap().is_empty());
             assert!(connector.scan(&ctx).unwrap().is_empty());
         }
+    }
+}
+
+#[test]
+fn hermetic_context_ignores_ambient_data_dir_outside_scan_roots() {
+    let dir = TempDir::new().unwrap();
+    let ambient_data = dir.path().join("ambient-data");
+    fs::create_dir_all(&ambient_data).unwrap();
+    let ambient_db = create_test_sqlite_db(&ambient_data);
+    let conn = open_test_connection(&ambient_db);
+    conn.execute_compat(
+        "INSERT INTO session (id, project_id, title, directory) VALUES ('sess-ambient', 'p', 'Ambient', '/ambient')",
+        &[],
+    )
+    .unwrap();
+    conn.execute_compat(
+        "INSERT INTO message (id, session_id, data) VALUES ('m-ambient', 'sess-ambient', '{\"role\":\"user\"}')",
+        &[],
+    )
+    .unwrap();
+    conn.execute_compat(
+        "INSERT INTO part (id, message_id, session_id, data) VALUES ('p-ambient', 'm-ambient', 'sess-ambient', '{\"type\":\"text\",\"text\":\"leaked\"}')",
+        &[],
+    )
+    .unwrap();
+    drop(conn);
+
+    let ambient_storage = ambient_data.join("storage");
+    fs::create_dir_all(ambient_storage.join("session/p")).unwrap();
+    fs::create_dir_all(ambient_storage.join("message/sess-leg")).unwrap();
+    fs::create_dir_all(ambient_storage.join("part/m-leg")).unwrap();
+    fs::write(
+        ambient_storage.join("session/p/sess-leg.json"),
+        r#"{"id":"sess-leg","title":"Legacy ambient"}"#,
+    )
+    .unwrap();
+    fs::write(
+        ambient_storage.join("message/sess-leg/m-leg.json"),
+        r#"{"id":"m-leg","role":"user"}"#,
+    )
+    .unwrap();
+    fs::write(
+        ambient_storage.join("part/m-leg/p-leg.json"),
+        r#"{"id":"p-leg","type":"text","text":"leaked"}"#,
+    )
+    .unwrap();
+
+    let unrelated = dir.path().join("unrelated-root");
+    fs::create_dir_all(&unrelated).unwrap();
+    let connector = OpenCodeConnector::new();
+
+    for data_dir in [ambient_data.clone(), ambient_db.clone(), ambient_storage.clone()] {
+        let outside_ctx = ScanContext::with_roots(
+            data_dir.clone(),
+            vec![ScanRoot::local(unrelated.clone())],
+            None,
+        )
+        .without_local_default_stores();
+        assert!(
+            connector.discover_source_files(&outside_ctx).unwrap().is_empty(),
+            "hermetic discovery leaked ambient data_dir {}",
+            data_dir.display()
+        );
+        assert!(
+            connector.scan(&outside_ctx).unwrap().is_empty(),
+            "hermetic scan leaked ambient data_dir {}",
+            data_dir.display()
+        );
+
+        let default_denied =
+            ScanContext::local_default(data_dir.clone(), None).without_local_default_stores();
+        assert!(
+            connector.discover_source_files(&default_denied).unwrap().is_empty(),
+            "hermetic default-detection discovery leaked data_dir {}",
+            data_dir.display()
+        );
+        assert!(
+            connector.scan(&default_denied).unwrap().is_empty(),
+            "hermetic default-detection scan leaked data_dir {}",
+            data_dir.display()
+        );
+
+        // When data_dir itself is inside scan_roots, hermetic scan still reads it.
+        let inside_ctx = ScanContext::with_roots(
+            data_dir,
+            vec![ScanRoot::local(ambient_data.clone())],
+            None,
+        )
+        .without_local_default_stores();
+        assert!(!connector.discover_source_files(&inside_ctx).unwrap().is_empty());
+        assert!(!connector.scan(&inside_ctx).unwrap().is_empty());
     }
 }

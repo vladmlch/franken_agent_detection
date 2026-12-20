@@ -118,3 +118,97 @@ fn no_default_stores_child() {
     assert_eq!(seen.contains("chatgpt"), cfg!(feature = "chatgpt"));
     assert_eq!(seen.contains("cursor"), cfg!(feature = "cursor"));
 }
+
+#[cfg(feature = "chatgpt")]
+#[test]
+fn chatgpt_env_and_dotenv_keys_respect_hermeticity() {
+    use base64::Engine as _;
+    use franken_agent_detection::Connector as _;
+
+    const CHILD_ROOT: &str = "FAD_CHATGPT_KEY_HERMETIC_ROOT";
+    let key = [9u8; 32];
+    let key_b64 = base64::engine::general_purpose::STANDARD.encode(key);
+
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = std::path::PathBuf::from(root);
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let explicit_root = root.join("explicit-chatgpt");
+        let allowed = ScanContext::with_roots(
+            state.clone(),
+            vec![ScanRoot::local(explicit_root)],
+            None,
+        );
+        let denied = allowed.clone().without_local_default_stores();
+        let default_conn = franken_agent_detection::ChatGptConnector::new();
+        let explicit_conn = franken_agent_detection::ChatGptConnector::with_encryption_key(key);
+
+        if std::env::var_os("FAD_EXPECT_ENV_KEY").is_some() {
+            assert!(
+                default_conn.discover_source_files(&denied).unwrap().is_empty(),
+                "chatgpt used ambient CHATGPT_ENCRYPTION_KEY when disabled"
+            );
+            assert!(
+                !default_conn.discover_source_files(&allowed).unwrap().is_empty(),
+                "chatgpt ignored CHATGPT_ENCRYPTION_KEY when allowed"
+            );
+        } else {
+            assert!(
+                default_conn.discover_source_files(&allowed).unwrap().is_empty(),
+                "chatgpt must not load CHATGPT_ENCRYPTION_KEY from a .env file"
+            );
+        }
+        assert!(
+            !explicit_conn.discover_source_files(&denied).unwrap().is_empty(),
+            "explicitly injected encryption key must work when ambient stores are disabled"
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    put(root, "explicit-chatgpt/conversations-v2-test/enc.data", "ciphertext");
+    let dotenv_dir = root.join("dotenv-cwd");
+    std::fs::create_dir_all(&dotenv_dir).unwrap();
+    std::fs::write(
+        dotenv_dir.join(".env"),
+        format!("CHATGPT_ENCRYPTION_KEY={key_b64}\n"),
+    )
+    .unwrap();
+
+    // Case 1: `.env` file present, process env var unset -> must NOT be read.
+    let dotenv_out = std::process::Command::new(std::env::current_exe().unwrap())
+        .current_dir(&dotenv_dir)
+        .args(["--exact", "chatgpt_env_and_dotenv_keys_respect_hermeticity", "--nocapture"])
+        .env(CHILD_ROOT, root)
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join(".config"))
+        .env_remove("CHATGPT_ENCRYPTION_KEY")
+        .env_remove("FAD_EXPECT_ENV_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        dotenv_out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&dotenv_out.stdout),
+        String::from_utf8_lossy(&dotenv_out.stderr)
+    );
+
+    // Case 2: real process env var set -> ignored when denied, used when allowed.
+    let env_out = std::process::Command::new(std::env::current_exe().unwrap())
+        .current_dir(&dotenv_dir)
+        .args(["--exact", "chatgpt_env_and_dotenv_keys_respect_hermeticity", "--nocapture"])
+        .env(CHILD_ROOT, root)
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join(".config"))
+        .env("CHATGPT_ENCRYPTION_KEY", &key_b64)
+        .env("FAD_EXPECT_ENV_KEY", "1")
+        .output()
+        .unwrap();
+    assert!(
+        env_out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&env_out.stdout),
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+}

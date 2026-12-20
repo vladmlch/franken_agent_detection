@@ -90,6 +90,21 @@ impl OpenCodeConnector {
         ctx.allow_local_default_stores && ctx.scan_roots.iter().all(|root| root.origin.is_local())
     }
 
+    pub(super) fn allow_local_data_dir(ctx: &ScanContext) -> bool {
+        if ctx.data_dir.as_os_str().is_empty() {
+            return false;
+        }
+        if ctx.use_default_detection() {
+            return ctx.allow_local_default_stores;
+        }
+        ctx.scan_roots.iter().all(|root| root.origin.is_local())
+            && (ctx.allow_local_default_stores
+                || ctx
+                    .scan_roots
+                    .iter()
+                    .any(|root| ctx.data_dir.starts_with(&root.path)))
+    }
+
     /// All known locations where OpenCode may store its SQLite database,
     /// in priority order. Exposed so that scan paths can fall back through
     /// them even when the caller provided an explicit (non-matching)
@@ -222,8 +237,7 @@ impl OpenCodeConnector {
 
     pub(super) fn sqlite_source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut db_candidates: Vec<ScanRoot> = Vec::new();
-        let allow_local_data_dir = ctx.scan_roots.iter().all(|root| root.origin.is_local());
-        if allow_local_data_dir {
+        if Self::allow_local_data_dir(ctx) {
             if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
                 db_candidates.push(ScanRoot::local(ctx.data_dir.clone()));
             } else if !ctx.data_dir.as_os_str().is_empty() {
@@ -265,15 +279,15 @@ impl OpenCodeConnector {
     pub(super) fn storage_source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut storage_roots: Vec<ScanRoot> = Vec::new();
         if ctx.use_default_detection() {
-            if ctx.data_dir.exists() && looks_like_opencode_storage(&ctx.data_dir) {
-                storage_roots.push(ScanRoot::local(ctx.data_dir.clone()));
-            } else if ctx.allow_local_default_stores {
-                if let Some(root) = Self::storage_root() {
+            if ctx.allow_local_default_stores {
+                if ctx.data_dir.exists() && looks_like_opencode_storage(&ctx.data_dir) {
+                    storage_roots.push(ScanRoot::local(ctx.data_dir.clone()));
+                } else if let Some(root) = Self::storage_root() {
                     storage_roots.push(ScanRoot::local(root));
                 }
             }
         } else {
-            if ctx.scan_roots.iter().all(|root| root.origin.is_local())
+            if Self::allow_local_data_dir(ctx)
                 && ctx.data_dir.exists()
                 && looks_like_opencode_storage(&ctx.data_dir)
             {

@@ -75,7 +75,7 @@ const TAG_SIZE: usize = 16;
 const KEY_SIZE: usize = 32;
 
 pub struct ChatGptConnector {
-    /// Optional encryption key for v2/v3 conversations
+    /// Explicitly injected encryption key for v2/v3 conversations.
     encryption_key: Option<[u8; KEY_SIZE]>,
 }
 
@@ -86,14 +86,11 @@ impl Default for ChatGptConnector {
 }
 
 impl ChatGptConnector {
-    pub fn new() -> Self {
-        let encryption_key = Self::load_encryption_key_from_env();
-        if encryption_key.is_some() {
-            tracing::info!(
-                "chatgpt encryption key loaded from environment, encrypted conversations will be decrypted"
-            );
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            encryption_key: None,
         }
-        Self { encryption_key }
     }
 
     /// Construct with an explicitly supplied AES-256 key, bypassing the
@@ -112,8 +109,9 @@ impl ChatGptConnector {
 
     /// Load encryption key from the explicit `CHATGPT_ENCRYPTION_KEY` env var.
     fn load_encryption_key_from_env() -> Option<[u8; KEY_SIZE]> {
-        // Try environment variable first (base64-encoded)
-        if let Ok(key_b64) = dotenvy::var("CHATGPT_ENCRYPTION_KEY") {
+        // Use `std::env::var` rather than `dotenvy::var` so hermetic or
+        // explicit-root scans never walk parent directories reading `.env`.
+        if let Ok(key_b64) = std::env::var("CHATGPT_ENCRYPTION_KEY") {
             if let Ok(key_bytes) = BASE64_STANDARD.decode(key_b64.trim()) {
                 if key_bytes.len() == KEY_SIZE {
                     let mut key = [0u8; KEY_SIZE];
@@ -389,7 +387,10 @@ impl ChatGptConnector {
     fn effective_encryption_key(&self, allow_local_default_stores: bool) -> Option<[u8; KEY_SIZE]> {
         self.encryption_key.or_else(|| {
             allow_local_default_stores
-                .then(Self::load_encryption_key_from_file)
+                .then(|| {
+                    Self::load_encryption_key_from_env()
+                        .or_else(Self::load_encryption_key_from_file)
+                })
                 .flatten()
         })
     }

@@ -1518,3 +1518,51 @@ fn same_process_live_wal_writer_falls_back_without_mutating_shm_read_marks() {
     assert_eq!(directory_names(&db), before_names);
     drop(writer);
 }
+
+#[cfg(unix)]
+#[test]
+fn dangling_wal_or_journal_symlink_defeats_empty_store_proof() {
+    use std::os::unix::fs::symlink;
+
+    // Case 1: 0-byte store with dangling -wal or -journal symlink.
+    for suffix in ["-wal", "-journal"] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("store.db");
+        std::fs::write(&db, []).unwrap();
+        symlink(dir.path().join("missing-target"), sidecar(&db, suffix)).unwrap();
+        assert!(
+            !store_is_provably_empty(&db),
+            "0-byte store with dangling {suffix} symlink must not be provably empty"
+        );
+    }
+
+    // Case 2: BusyRecovery zero-table WAL store with dangling -wal or -journal symlink.
+    for suffix in ["-wal", "-journal"] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = zero_table_store(dir.path(), "store.db");
+        {
+            let conn = Connection::open(db.to_string_lossy().as_ref()).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=wal;
+                 CREATE TABLE wal_probe (x INTEGER);
+                 DROP TABLE wal_probe;",
+            )
+            .unwrap();
+            conn.query_row_map::<(i64, i64, i64), _>(
+                "PRAGMA wal_checkpoint(TRUNCATE);",
+                &[],
+                |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+            )
+            .unwrap();
+            conn.set_no_ckpt_on_close(true).unwrap();
+        }
+        damage_shm(&db, "absent");
+        let target = sidecar(&db, suffix);
+        let _ = std::fs::remove_file(&target);
+        symlink(dir.path().join("missing-target"), &target).unwrap();
+        assert!(
+            !store_is_provably_empty(&db),
+            "BusyRecovery store with dangling {suffix} symlink must not be provably empty"
+        );
+    }
+}

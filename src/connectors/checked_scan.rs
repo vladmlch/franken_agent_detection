@@ -88,7 +88,14 @@ impl ScanFailures {
             path.display()
         );
         self.record_sample(path.display().to_string());
-        if self.first_error.is_none() {
+        let should_replace = match &self.first_error {
+            None => true,
+            Some(existing) => {
+                existing.downcast_ref::<std::io::Error>().is_none()
+                    && error.downcast_ref::<std::io::Error>().is_some()
+            }
+        };
+        if should_replace {
             self.first_error = Some(error);
         }
     }
@@ -647,5 +654,28 @@ mod tests {
             rendered.contains("dangling.db"),
             "dangling symlink candidate must be recorded: {rendered}"
         );
+    }
+
+    #[test]
+    fn untyped_first_error_is_superseded_by_later_io_error() {
+        let mut failures = ScanFailures::sources("TestConnector");
+        failures.record(Path::new("parse-bad.jsonl"), anyhow!("malformed record"));
+        failures.record(
+            Path::new("unreadable.jsonl"),
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        );
+        failures.record(
+            Path::new("missing.jsonl"),
+            std::io::Error::new(std::io::ErrorKind::NotFound, "gone"),
+        );
+        let err = failures.finish().unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("parse-bad.jsonl"), "{rendered}");
+        assert!(rendered.contains("unreadable.jsonl"), "{rendered}");
+        assert!(rendered.contains("missing.jsonl"), "{rendered}");
+        let io_err = err
+            .downcast_ref::<std::io::Error>()
+            .expect("later io::Error must supersede untyped first_error");
+        assert_eq!(io_err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

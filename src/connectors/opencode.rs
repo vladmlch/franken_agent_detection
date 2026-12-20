@@ -122,7 +122,7 @@ impl Connector for OpenCodeConnector {
         // fall through to the "join opencode.db" branch and produce a
         // nonsense `/path/to/file.db/opencode.db` candidate.
         let mut db_candidates: Vec<PathBuf> = Vec::new();
-        let allow_local_data_dir = ctx.scan_roots.iter().all(|root| root.origin.is_local());
+        let allow_local_data_dir = Self::allow_local_data_dir(ctx);
         if allow_local_data_dir {
             if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
                 db_candidates.push(ctx.data_dir.clone());
@@ -222,10 +222,10 @@ impl Connector for OpenCodeConnector {
         // --- Phase 2: Fall back to JSON file storage (pre-v1.2) ---
         let mut storage_roots: Vec<PathBuf> = Vec::new();
         if ctx.use_default_detection() {
-            if ctx.data_dir.exists() && looks_like_opencode_storage(&ctx.data_dir) {
-                storage_roots.push(ctx.data_dir.clone());
-            } else if ctx.allow_local_default_stores {
-                if let Some(root) = Self::storage_root() {
+            if ctx.allow_local_default_stores {
+                if ctx.data_dir.exists() && looks_like_opencode_storage(&ctx.data_dir) {
+                    storage_roots.push(ctx.data_dir.clone());
+                } else if let Some(root) = Self::storage_root() {
                     storage_roots.push(root);
                 }
             }

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 /// Read an environment variable, trimming whitespace and treating empty strings as unset.
 pub(crate) fn env_var_nonempty(key: &str) -> Option<String> {
-    dotenvy::var(key).ok().and_then(|value| {
+    std::env::var(key).ok().and_then(|value| {
         let trimmed = value.trim();
         if trimmed.is_empty() {
             None
@@ -41,13 +41,12 @@ pub(crate) fn env_path_nonempty(key: &str) -> Option<PathBuf> {
 /// require a usable working directory; absolute entries do not. Entries are
 /// literal filesystem paths (no shell or tilde expansion).
 pub(crate) fn excluded_scan_paths_from_env() -> anyhow::Result<Vec<PathBuf>> {
-    let value = match dotenvy::var("CASS_EXCLUDE_PATHS") {
+    let value = match std::env::var("CASS_EXCLUDE_PATHS") {
         Ok(value) => value,
-        Err(dotenvy::Error::EnvVar(std::env::VarError::NotPresent)) => return Ok(Vec::new()),
-        Err(dotenvy::Error::EnvVar(std::env::VarError::NotUnicode(_))) => {
+        Err(std::env::VarError::NotPresent) => return Ok(Vec::new()),
+        Err(std::env::VarError::NotUnicode(_)) => {
             anyhow::bail!("CASS_EXCLUDE_PATHS must contain valid Unicode");
         }
-        Err(error) => return Err(error).context("could not read CASS_EXCLUDE_PATHS"),
     };
     excluded_scan_paths_from(&value, std::env::current_dir().ok().as_deref())
 }

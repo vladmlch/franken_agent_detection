@@ -323,6 +323,7 @@ impl QoderConnector {
     ) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut seen_files = HashSet::new();
+        let mut seen_title_files = HashSet::new();
         let mut out = Vec::new();
         for root in Self::source_roots(ctx) {
             if !root.path.exists() {
@@ -377,7 +378,11 @@ impl QoderConnector {
                         .with_fs_metadata(),
                     );
                 }
-                out.extend(title_sources);
+                for title_source in dependencies::existing_sources(title_sources) {
+                    if seen_title_files.insert(dedupe_path_key(&title_source.source_path)) {
+                        out.push(title_source);
+                    }
+                }
             }
         }
         Ok(out)

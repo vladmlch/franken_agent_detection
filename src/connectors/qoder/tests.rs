@@ -1045,3 +1045,187 @@ fn should_scan_targets_only_transcript_not_title_db_sidecars() {
     );
     assert_eq!(second_completions, 0);
 }
+
+#[cfg(any(feature = "cursor", feature = "opencode", feature = "devin", feature = "qoder-sqlite"))]
+#[test]
+fn checkpointed_title_store_tracks_absent_wal_and_journal_in_required_sidecars() {
+    use crate::connectors::sqlite_sync::Connection;
+
+    let temp = TempDir::new().unwrap();
+    let projects = temp.path().join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    let id = "33333333-3333-4333-8333-333333333333";
+    let transcript = projects.join(format!("{id}.jsonl"));
+    fs::write(
+        &transcript,
+        r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"Prompt"}}"#,
+    )
+    .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&transcript)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .unwrap();
+
+    let db = temp.path().join("main.sqlite");
+    let writer = Connection::open(db.to_str().unwrap()).unwrap();
+    writer
+        .execute_batch(&format!(
+            "CREATE TABLE chat_sessions (session_id TEXT PRIMARY KEY, title TEXT);
+             INSERT INTO chat_sessions VALUES ('{id}', 'Checkpointed title');"
+        ))
+        .unwrap();
+    drop(writer);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&db)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .unwrap();
+
+    let wal = temp.path().join("main.sqlite-wal");
+    let journal = temp.path().join("main.sqlite-journal");
+    assert!(!wal.exists(), "fixture must start checkpointed with no -wal");
+    assert!(!journal.exists(), "fixture must start with no -journal");
+
+    let resolve = |_: &Path| Some(db.clone());
+    // Absent -wal/-journal must NOT defeat since_ts filtering.
+    let stale_ctx = ScanContext::with_roots(
+        temp.path().join("state"),
+        vec![ScanRoot::local(projects.clone())],
+        Some(1_750_000_000_000),
+    );
+    assert!(
+        QoderConnector::discover_sources_with_title_resolver(&stale_ctx, &resolve)
+            .unwrap()
+            .is_empty(),
+        "absent -wal/-journal must not look modified since ctx.since_ts"
+    );
+
+    let ctx = ScanContext::with_roots(
+        temp.path().join("state"),
+        vec![ScanRoot::local(projects)],
+        None,
+    );
+    let inventory = QoderConnector::discover_sources_with_title_resolver(&ctx, &resolve).unwrap();
+    assert!(inventory.iter().any(|s| s.source_path == db));
+    assert!(
+        !inventory.iter().any(|s| s.source_path == wal),
+        "discover_source_files must omit absent -wal"
+    );
+    assert!(
+        !inventory.iter().any(|s| s.source_path == journal),
+        "discover_source_files must omit absent -journal"
+    );
+
+    let mut completions = Vec::new();
+    let mut on_complete = |completion: &SourceCompletion| {
+        completions.push(completion.clone());
+        Ok(())
+    };
+    let mut conversations = Vec::new();
+    scan_qoder_with_title_resolver(
+        &ctx,
+        &[],
+        &mut SourceScanHooks {
+            should_scan_source: None,
+            on_source_complete: Some(&mut on_complete),
+        },
+        &resolve,
+        &mut |conv| {
+            conversations.push(conv);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].title.as_deref(), Some("Checkpointed title"));
+    assert_eq!(completions.len(), 1, "absent-to-absent sidecars must still complete");
+    assert!(completions[0].required_sidecars.iter().any(|s| s.source_path == db));
+    assert!(
+        completions[0]
+            .required_sidecars
+            .iter()
+            .any(|s| s.source_path == wal && s.size_bytes.is_none() && s.modified_at_ms.is_none()),
+        "checkpointed scan must record absent main.sqlite-wal in required_sidecars"
+    );
+    assert!(
+        completions[0]
+            .required_sidecars
+            .iter()
+            .any(|s| s.source_path == journal && s.size_bytes.is_none() && s.modified_at_ms.is_none()),
+        "checkpointed scan must record absent main.sqlite-journal in required_sidecars"
+    );
+
+    // If -wal appears mid-parse, completion must be withheld.
+    let mut mid_parse_completions = 0;
+    let mut on_complete = |_: &SourceCompletion| {
+        mid_parse_completions += 1;
+        Ok(())
+    };
+    scan_qoder_with_title_resolver(
+        &ctx,
+        &[],
+        &mut SourceScanHooks {
+            should_scan_source: None,
+            on_source_complete: Some(&mut on_complete),
+        },
+        &resolve,
+        &mut |_| {
+            fs::write(&wal, b"new-wal-frame").unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(mid_parse_completions, 0, "newly appeared -wal must withhold completion");
+}
+
+#[cfg(any(feature = "cursor", feature = "opencode", feature = "devin", feature = "qoder-sqlite"))]
+#[test]
+fn discover_sources_emits_shared_title_database_only_once() {
+    use crate::connectors::sqlite_sync::Connection;
+
+    let temp = TempDir::new().unwrap();
+    let projects = temp.path().join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    for id in [
+        "44444444-4444-4444-8444-444444444441",
+        "44444444-4444-4444-8444-444444444442",
+        "44444444-4444-4444-8444-444444444443",
+    ] {
+        let transcript = projects.join(format!("{id}.jsonl"));
+        fs::write(
+            &transcript,
+            r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"Prompt"}}"#,
+        )
+        .unwrap();
+    }
+
+    let db = temp.path().join("main.sqlite");
+    let writer = Connection::open(db.to_str().unwrap()).unwrap();
+    writer
+        .execute_batch("CREATE TABLE chat_sessions (session_id TEXT PRIMARY KEY, title TEXT);")
+        .unwrap();
+    drop(writer);
+    let wal = temp.path().join("main.sqlite-wal");
+    fs::write(&wal, b"wal-bytes").unwrap();
+
+    let ctx = ScanContext::with_roots(
+        temp.path().join("state"),
+        vec![ScanRoot::local(projects)],
+        None,
+    );
+    let resolve = |_: &Path| Some(db.clone());
+    let inventory = QoderConnector::discover_sources_with_title_resolver(&ctx, &resolve).unwrap();
+    assert_eq!(
+        inventory.iter().filter(|s| s.source_path == db).count(),
+        1,
+        "shared main.sqlite must be emitted once across 3 transcripts"
+    );
+    assert_eq!(
+        inventory.iter().filter(|s| s.source_path == wal).count(),
+        1,
+        "shared main.sqlite-wal must be emitted once across 3 transcripts"
+    );
+}

@@ -254,9 +254,33 @@ fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Whether the sidecar exists at all (any filesystem object).
-fn sidecar_exists(path: &Path) -> bool {
-    path.symlink_metadata().is_ok()
+/// Inspect a SQLite sidecar path without following symlinks.
+///
+/// Returns `Ok(None)` only when the entry is absent (`NotFound`),
+/// `Ok(Some(meta))` when any filesystem object exists (including symlinks),
+/// and `Err` for any other metadata error.
+fn sidecar_symlink_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, SqliteError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Inspect a sidecar path without following symlinks, failing closed if the
+/// entry is a symlink (including dangling symlinks) or any non-regular object.
+fn regular_sidecar_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, SqliteError> {
+    let Some(meta) = sidecar_symlink_metadata(path)? else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("SQLite sidecar is not a regular file: {}", path.display()),
+        )
+        .into());
+    }
+    Ok(Some(meta))
 }
 
 /// Size + mtime of one store file, to detect an app writing while we copy.
@@ -276,6 +300,19 @@ fn stable_stamp(path: &Path) -> Result<Option<StableStamp>, SqliteError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// [`StableStamp`] of a sidecar file (`-wal` or `-journal`), or `None` when
+/// absent. Uses `symlink_metadata` so dangling symlinks and non-regular
+/// objects fail closed instead of looking absent.
+fn sidecar_stable_stamp(path: &Path) -> Result<Option<StableStamp>, SqliteError> {
+    let Some(meta) = regular_sidecar_metadata(path)? else {
+        return Ok(None);
+    };
+    Ok(Some(StableStamp {
+        len: meta.len(),
+        mtime: meta.modified()?,
+    }))
 }
 
 /// Create a fresh private directory for one store snapshot copy.
@@ -398,8 +435,8 @@ fn open_snapshot_copy(db_path: &Path, budget: &SnapshotBudget) -> Result<Connect
     let journal_path = sidecar_path(db_path, "-journal");
     for attempt in 0..2 {
         let before_db = stable_stamp(db_path)?;
-        let before_wal = stable_stamp(&wal_path)?;
-        let before_journal = stable_stamp(&journal_path)?;
+        let before_wal = sidecar_stable_stamp(&wal_path)?;
+        let before_journal = sidecar_stable_stamp(&journal_path)?;
         let Some(before_db) = before_db else {
             return Err(SqliteError::Internal(format!(
                 "the store vanished before it could be snapshotted: {}",
@@ -448,19 +485,19 @@ fn open_snapshot_copy(db_path: &Path, budget: &SnapshotBudget) -> Result<Connect
         let copy_db = snapshot.dir.join(file_name);
         std::fs::copy(db_path, &copy_db)?;
         clear_copy_readonly(&copy_db)?;
-        if wal_path.is_file() {
+        if regular_sidecar_metadata(&wal_path)?.is_some() {
             let copy_wal = sidecar_path(&copy_db, "-wal");
             std::fs::copy(&wal_path, &copy_wal)?;
             clear_copy_readonly(&copy_wal)?;
         }
-        if journal_path.is_file() {
+        if regular_sidecar_metadata(&journal_path)?.is_some() {
             let copy_journal = sidecar_path(&copy_db, "-journal");
             std::fs::copy(&journal_path, &copy_journal)?;
             clear_copy_readonly(&copy_journal)?;
         }
         let stable = stable_stamp(db_path)?.is_some_and(|after| after == before_db)
-            && stable_stamp(&wal_path)? == before_wal
-            && stable_stamp(&journal_path)? == before_journal;
+            && sidecar_stable_stamp(&wal_path)? == before_wal
+            && sidecar_stable_stamp(&journal_path)? == before_journal;
         if !stable {
             // The app wrote while we copied: discard this copy and retry once.
             drop(snapshot);
@@ -921,8 +958,12 @@ pub fn open_external_strict_in_place(db_path: &Path) -> Result<Connection, Sqlit
 
     // A live rollback journal means the store needs recovery a read-only
     // open must not perform: the snapshot copy will roll it back privately.
+    // Inspect with `symlink_metadata` so dangling symlinks or non-regular
+    // sidecars fail closed instead of looking absent.
     let journal_path = sidecar_path(db_path, "-journal");
-    if std::fs::metadata(&journal_path).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+    if let Some(journal_meta) = regular_sidecar_metadata(&journal_path)?
+        && journal_meta.len() > 0
+    {
         let mut first = [0_u8; 1];
         match std::fs::File::open(&journal_path).and_then(|mut f| f.read_exact(&mut first)) {
             Ok(()) if first[0] != 0 => return Err(SqliteError::BusyRecovery),
@@ -934,8 +975,8 @@ pub fn open_external_strict_in_place(db_path: &Path) -> Result<Connection, Sqlit
     let is_wal_header = header[18] == 2 || header[19] == 2;
     let wal_path = sidecar_path(db_path, "-wal");
     let shm_path = sidecar_path(db_path, "-shm");
-    let wal_exists = sidecar_exists(&wal_path);
-    let shm_exists = sidecar_exists(&shm_path);
+    let wal_exists = regular_sidecar_metadata(&wal_path)?.is_some();
+    let shm_exists = regular_sidecar_metadata(&shm_path)?.is_some();
 
     // Mode 1 — pure rollback-mode store: no WAL marker anywhere, so a
     // read-only open cannot create `-wal` / `-shm`.

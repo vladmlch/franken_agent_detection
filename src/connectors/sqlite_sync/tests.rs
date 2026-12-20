@@ -1566,3 +1566,84 @@ fn dangling_wal_or_journal_symlink_defeats_empty_store_proof() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn rollback_empty_store_with_dangling_sidecar_symlink_fails_closed() {
+    use std::os::unix::fs::symlink;
+
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = zero_table_store(dir.path(), "store.db");
+        let header = std::fs::read(&db).unwrap();
+        assert_eq!(
+            &header[18..20],
+            &[1, 1],
+            "fixture must be a rollback-mode SQLite database"
+        );
+        symlink(dir.path().join("missing-target"), sidecar(&db, suffix)).unwrap();
+
+        assert!(
+            !store_is_provably_empty(&db),
+            "rollback-mode empty store with dangling {suffix} symlink must not be provably empty"
+        );
+        let Err(strict_err) = open_external_strict_in_place(&db) else {
+            panic!("rollback-mode store with dangling {suffix} symlink must fail strict open");
+        };
+        assert!(
+            matches!(strict_err, SqliteError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData),
+            "dangling {suffix} symlink strict open: unexpected error {strict_err:?}"
+        );
+        let Err(fallback_err) =
+            open_read_only_with_snapshot_fallback(db.to_string_lossy().as_ref())
+        else {
+            panic!("rollback-mode store with dangling {suffix} symlink must fail fallback open");
+        };
+        assert!(
+            matches!(fallback_err, SqliteError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData),
+            "dangling {suffix} symlink fallback open: unexpected error {fallback_err:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[serial]
+#[test]
+fn snapshot_copy_and_fallback_fail_closed_on_dangling_wal_or_journal_symlink() {
+    use std::os::unix::fs::symlink;
+
+    for suffix in ["-wal", "-journal"] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = wal_mode_store(dir.path());
+        damage_shm(&db, "absent");
+        let target = sidecar(&db, suffix);
+        let _ = std::fs::remove_file(&target);
+        symlink(dir.path().join("missing-target"), &target).unwrap();
+
+        let Err(fallback_err) =
+            open_read_only_with_snapshot_fallback(db.to_string_lossy().as_ref())
+        else {
+            panic!("dangling {suffix} symlink must fail closed in fallback open");
+        };
+        assert!(
+            matches!(fallback_err, SqliteError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData),
+            "dangling {suffix} symlink fallback open: unexpected error {fallback_err:?}"
+        );
+
+        let budget = SnapshotBudget {
+            max_bytes: SNAPSHOT_FALLBACK_MAX_BYTES,
+            free_bytes: u64::MAX,
+        };
+        let Err(snapshot_err) = open_snapshot_copy(&db, &budget) else {
+            panic!("dangling {suffix} symlink must fail closed in open_snapshot_copy");
+        };
+        assert!(
+            matches!(snapshot_err, SqliteError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData),
+            "dangling {suffix} symlink open_snapshot_copy: unexpected error {snapshot_err:?}"
+        );
+        assert!(
+            leaked_snapshot_dirs().is_empty(),
+            "failed snapshot copy on dangling {suffix} symlink must not leak a temp dir"
+        );
+    }
+}

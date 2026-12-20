@@ -135,7 +135,7 @@ fn chatgpt_env_and_dotenv_keys_respect_hermeticity() {
         std::fs::create_dir_all(&state).unwrap();
         let explicit_root = root.join("explicit-chatgpt");
         let allowed = ScanContext::with_roots(
-            state.clone(),
+            state,
             vec![ScanRoot::local(explicit_root)],
             None,
         );

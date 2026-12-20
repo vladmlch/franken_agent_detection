@@ -990,6 +990,13 @@ fn excluding_continuation_directory_excludes_the_whole_multi_day_thread() {
 fn unreadable_excluded_directory_does_not_record_walk_failure() {
     use std::os::unix::fs::PermissionsExt;
 
+    struct RestorePermissions(PathBuf);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
     const CHILD_ROOT: &str = "FAD_CODEX_EXCLUDED_WALK_ERR_ROOT";
     if let Some(root) = std::env::var_os(CHILD_ROOT) {
         let root = PathBuf::from(root);
@@ -1006,13 +1013,6 @@ fn unreadable_excluded_directory_does_not_record_walk_failure() {
             .unwrap();
         assert_eq!(discovered.len(), 1);
         return;
-    }
-
-    struct RestorePermissions(PathBuf);
-    impl Drop for RestorePermissions {
-        fn drop(&mut self) {
-            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
-        }
     }
 
     let fixture = Fixture::new();

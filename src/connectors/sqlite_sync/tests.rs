@@ -1,22 +1,20 @@
 use super::*;
 use serial_test::serial;
 
-/// Snapshot copies this process has under the system temp dir.
+/// Snapshot copies created by the current test thread that still exist.
+///
+/// This deliberately does not scan the shared system temp dir: unrelated
+/// connector tests can hold their own `fad-sqlite-snapshot-*` copies
+/// concurrently, and those copies are not evidence of a leak in this test.
 fn leaked_snapshot_dirs() -> Vec<PathBuf> {
-    std::fs::read_dir(std::env::temp_dir())
-        .map(|entries| {
-            entries
-                .filter_map(std::result::Result::ok)
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("fad-sqlite-snapshot-")
-                })
-                .map(|entry| entry.path())
-                .collect()
-        })
-        .unwrap_or_default()
+    TEST_CREATED_SNAPSHOT_DIRS.with(|created| {
+        created
+            .borrow()
+            .iter()
+            .filter(|path| path.exists())
+            .cloned()
+            .collect()
+    })
 }
 
 /// Path of a SQLite sidecar file (`<db>-wal`, `<db>-shm`, `-journal`).
@@ -1479,6 +1477,7 @@ fn wal_database_with_table_only_in_wal_and_damaged_shm_is_not_provably_empty() {
 }
 
 #[cfg(unix)]
+#[serial]
 #[test]
 fn same_process_live_wal_writer_falls_back_without_mutating_shm_read_marks() {
     let dir = tempfile::TempDir::new().unwrap();

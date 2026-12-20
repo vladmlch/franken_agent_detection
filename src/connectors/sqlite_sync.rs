@@ -206,6 +206,15 @@ impl RowExt for rusqlite::Row<'_> {
 /// dirs; `std::fs::create_dir` refuses an existing name.
 static SNAPSHOT_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+// Exact snapshot directories created on the current test thread. Unit tests
+// use this per-thread ledger instead of scanning the shared system temp dir,
+// where concurrent connector tests may legitimately hold their own copies.
+#[cfg(test)]
+thread_local! {
+    static TEST_CREATED_SNAPSHOT_DIRS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The largest db + `-wal` total the snapshot-copy fallback will copy into
 /// the temp dir (F18): 2 GiB.
 ///
@@ -326,7 +335,11 @@ fn fresh_snapshot_dir() -> Result<SnapshotDir, SqliteError> {
             sequence
         ));
         match std::fs::create_dir(&dir) {
-            Ok(()) => return Ok(SnapshotDir { dir }),
+            Ok(()) => {
+                #[cfg(test)]
+                TEST_CREATED_SNAPSHOT_DIRS.with(|created| created.borrow_mut().push(dir.clone()));
+                return Ok(SnapshotDir { dir });
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }

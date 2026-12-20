@@ -324,18 +324,37 @@ fn invalid_utf8_requires_retry_instead_of_partial_success() {
     );
 
     fs::write(sessions.join("rollout-badbytes.jsonl"), &bytes).unwrap();
+    fs::write(sessions.join("rollout-good.jsonl"),
+        "{\"type\":\"response_item\",\"payload\":{\"role\":\"user\",\"content\":\"Healthy\"}}\n",
+    ).unwrap();
 
     let connector = CodexConnector::new();
     let ctx = ScanContext::local_default(codex_dir.clone(), None);
-    let result = connector.scan(&ctx);
-
-    let error = result.expect_err("invalid UTF-8 must not certify partial history");
+    let mut conversations = Vec::new();
+    let error = connector.scan_with_callback(&ctx, &mut |conv| {
+        conversations.push(conv);
+        Ok(())
+    }).expect_err("invalid UTF-8 must not certify partial history");
+    assert!(error.to_string().contains("rollout-badbytes.jsonl"));
     assert_eq!(
         error
             .downcast_ref::<std::io::Error>()
             .map(std::io::Error::kind),
         Some(std::io::ErrorKind::InvalidData)
     );
+    assert_eq!(
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::InvalidData)
+    );
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].messages[0].content, "Healthy");
+    let error = connector.scan_with_callback(&ctx, &mut |_| {
+        anyhow::bail!("callback cancelled")
+    }).unwrap_err();
+    assert_eq!(error.to_string(), "callback cancelled");
 }
 
 #[test]
@@ -774,7 +793,7 @@ fn token_counts_do_not_cross_the_latest_user_boundary() {
             let payload = if cumulative {
                 json!({"type":"token_count","info":{
                     "last_token_usage":{"input_tokens":input,"output_tokens":output},
-                    "total_token_usage":{"input_tokens":input,"output_tokens":output}
+                    "total_token_usage":{"total_tokens":input + output}
                 }})
             } else {
                 json!({"type":"token_count","input_tokens":input,"output_tokens":output})

@@ -455,6 +455,7 @@ pub(super) fn scan_codex_with_hooks(
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
 ) -> Result<()> {
     let excluded_paths = CodexScanExclusions::from_env()?;
+    let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Codex");
 
     for thread in segments::group(CodexConnector::rollout_candidates(ctx)) {
         // Excluded sources must not reach pre-parse hooks or completions, and
@@ -511,7 +512,13 @@ pub(super) fn scan_codex_with_hooks(
             &identity_segment.sessions_dir,
         );
 
-        let merged = merge_thread_segments(&thread, ctx)?;
+        let merged = match merge_thread_segments(&thread, ctx) {
+            Ok(merged) => merged,
+            Err(error) => {
+                failures.record(&identity_segment.path, error);
+                continue;
+            }
+        };
         if merged.messages.is_empty() {
             continue;
         }
@@ -547,5 +554,5 @@ pub(super) fn scan_codex_with_hooks(
         }
     }
 
-    Ok(())
+    failures.finish()
 }

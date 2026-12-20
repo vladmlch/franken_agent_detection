@@ -807,9 +807,8 @@ fn scan_handles_invalid_json() {
 
     let connector = GeminiConnector::new();
     let ctx = ScanContext::local_default(dir.path().to_path_buf(), None);
-    let convs = connector.scan(&ctx).unwrap();
-
-    assert!(convs.is_empty());
+    let error = connector.scan(&ctx).unwrap_err();
+    assert!(error.to_string().contains("session-1.json"));
 }
 
 #[test]
@@ -1074,12 +1073,11 @@ fn truncated_json_file_handled() {
     let ctx = ScanContext::local_default(dir.path().to_path_buf(), None);
     let result = connector.scan(&ctx);
 
-    assert!(result.is_ok(), "truncated JSON should not cause errors");
-    assert!(result.unwrap().is_empty());
+    assert!(result.is_err(), "truncated JSON must keep the watermark retryable");
 }
 
 #[test]
-fn invalid_utf8_file_skipped() {
+fn invalid_utf8_file_fails_after_healthy_sources_are_emitted() {
     let dir = TempDir::new().unwrap();
     let hash_dir = dir.path().join("gemini_hash");
     let chats_dir = hash_dir.join("chats");
@@ -1101,13 +1099,12 @@ fn invalid_utf8_file_skipped() {
 
     let connector = GeminiConnector::new();
     let ctx = ScanContext::local_default(dir.path().to_path_buf(), None);
-    let result = connector.scan(&ctx);
-
-    assert!(
-        result.is_ok(),
-        "invalid UTF-8 file should be skipped gracefully"
-    );
-    let convs = result.unwrap();
+    let mut convs = Vec::new();
+    let error = connector.scan_with_callback(&ctx, &mut |conv| {
+        convs.push(conv);
+        Ok(())
+    }).unwrap_err();
+    assert!(error.to_string().contains("session-badutf8.json"));
     // The valid session should still be parsed
     assert_eq!(convs.len(), 1);
     assert_eq!(convs[0].messages[0].content, "Valid");
@@ -1202,11 +1199,10 @@ fn deeply_nested_json_does_not_stack_overflow() {
     let ctx = ScanContext::local_default(dir.path().to_path_buf(), None);
     let result = connector.scan(&ctx);
 
-    assert!(
-        result.is_ok(),
-        "deeply nested JSON should not cause stack overflow"
-    );
-    assert!(result.unwrap().is_empty());
+    // A depth-limit error is a retryable source failure; it must not panic.
+    if let Ok(conversations) = result {
+        assert!(conversations.is_empty());
+    }
 }
 
 #[test]
@@ -1534,7 +1530,7 @@ fn json_stream_handles_bom_whitespace_array_dispatch_and_truncated_mid_array() {
                 Ok(())
             },
         )
-        .unwrap();
+        .unwrap_err();
     assert_eq!(emitted.len(), 1);
     assert_eq!(emitted[0].external_id.as_deref(), Some("bom-s1"));
     assert_eq!(completed.len(), 1);

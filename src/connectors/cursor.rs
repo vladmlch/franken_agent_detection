@@ -213,7 +213,7 @@ impl CursorConnector {
                     );
                 }
                 Err(e) => {
-                    failures.record(db_path, &e);
+                    failures.record(db_path, e);
                 }
             }
         }

@@ -22,7 +22,6 @@ pub mod scan;
 // Local fix (cass review 2026-11-02 F5, generalized by F9): store-style
 // SQLite connectors share one checked-scan collector so a store that
 // cannot be read fails the scan instead of hiding.
-#[cfg(any(feature = "cursor", feature = "opencode", feature = "devin"))]
 pub(crate) mod checked_scan;
 // Internal synchronous `rusqlite` facade shared by every `*-sqlite`
 // connector feature (see connectors/sqlite_sync.rs); `_sqlite-sync` alone

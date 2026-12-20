@@ -901,6 +901,7 @@ impl Connector for ChatGptConnector {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let roots = Self::source_roots(ctx);
         let encryption_key = self.effective_encryption_key(ctx.allow_local_default_stores);
+        let mut failures = super::checked_scan::ScanFailures::sources("ChatGPT");
 
         for root in roots {
             if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
@@ -986,13 +987,14 @@ impl Connector for ChatGptConnector {
                                     "chatgpt failed to parse conversation"
                                 );
                             }
+                            failures.record(&path, e);
                         }
                     }
                 }
             }
         }
 
-        Ok(())
+        failures.finish()
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {

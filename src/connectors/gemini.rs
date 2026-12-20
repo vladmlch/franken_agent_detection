@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use walkdir::WalkDir;
@@ -553,25 +553,14 @@ impl GeminiConnector {
         Ok(Value::Object(session))
     }
 
-    fn parse_session_file(file: &Path) -> Option<ParsedGeminiSession> {
+    fn parse_session_file(file: &Path) -> Result<Option<ParsedGeminiSession>> {
         // Legacy whole-file sessions can still carry large message bodies;
         // enforce the project's 100MB scan cap.
-        if let Ok(metadata) = fs::metadata(file)
-            && metadata.len() > MAX_SCAN_FILE_BYTES
-        {
-            tracing::warn!(
-                path = %file.display(),
-                "gemini: session exceeds the scan size cap; skipping"
-            );
-            return None;
+        let file_handle = super::utils::open_regular_no_follow(file)
+            .with_context(|| format!("open Gemini session {}", file.display()))?;
+        if file_handle.metadata()?.len() > MAX_SCAN_FILE_BYTES {
+            bail!("Gemini session {} exceeds the scan size cap", file.display());
         }
-        let file_handle = match fs::File::open(file) {
-            Ok(handle) => handle,
-            Err(error) => {
-                tracing::warn!(path = %file.display(), %error, "failed to open Gemini session");
-                return None;
-            }
-        };
         let reader = std::io::BufReader::new(file_handle);
         let is_jsonl = file
             .extension()
@@ -579,22 +568,12 @@ impl GeminiConnector {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"));
 
         if is_jsonl {
-            return match Self::replay_jsonl_session(reader, file) {
-                Ok(value) => parsed_session_from_value(value),
-                Err(error) => {
-                    tracing::warn!(path = %file.display(), %error, "failed to read Gemini session");
-                    None
-                }
-            };
+            return Self::replay_jsonl_session(reader, file)
+                .map(parsed_session_from_value)
+                .map_err(anyhow::Error::from);
         }
 
-        match parse_json_session_reader(reader) {
-            Ok(session) => session,
-            Err(error) => {
-                tracing::warn!(path = %file.display(), %error, "failed to parse Gemini session");
-                None
-            }
-        }
+        parse_json_session_reader(reader)
     }
 
     fn normalize_message_role(message_type: &str) -> &str {
@@ -1068,7 +1047,8 @@ fn parse_json_session_reader(reader: impl BufRead) -> Result<Option<ParsedGemini
                 messages: state.messages,
             }))
         }
-        JsonContainerKind::Empty | JsonContainerKind::Other(_) => {
+        JsonContainerKind::Empty => Ok(None),
+        JsonContainerKind::Other(_) => {
             bail!("expected Gemini JSON session object or array")
         }
     }
@@ -1090,6 +1070,7 @@ fn scan_gemini_with_hooks(
 ) -> Result<()> {
     let excluded_paths = excluded_scan_paths_from_env()?;
     let roots: Vec<ScanRoot> = GeminiConnector::source_roots(ctx);
+    let mut failures = super::checked_scan::ScanFailures::sources("Gemini");
 
     for root in roots {
         if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
@@ -1118,8 +1099,13 @@ fn scan_gemini_with_hooks(
             }
             ctx.tick();
 
-            let Some(parsed) = GeminiConnector::parse_session_file(&file) else {
-                continue;
+            let parsed = match GeminiConnector::parse_session_file(&file) {
+                Ok(Some(parsed)) => parsed,
+                Ok(None) => continue,
+                Err(error) => {
+                    failures.record(&file, error);
+                    continue;
+                }
             };
             let ParsedGeminiSession {
                 session_id,
@@ -1196,7 +1182,7 @@ fn scan_gemini_with_hooks(
         }
     }
 
-    Ok(())
+    failures.finish()
 }
 
 impl Connector for GeminiConnector {

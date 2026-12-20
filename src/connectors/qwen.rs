@@ -336,6 +336,7 @@ impl Connector for QwenConnector {
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
+        let mut failures = super::checked_scan::ScanFailures::sources("Qwen");
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
         for source_root in Self::source_roots(ctx) {
             let root = source_root.root;
@@ -368,12 +369,13 @@ impl Connector for QwenConnector {
                             error = %e,
                             "qwen parse error"
                         );
+                        failures.record(&session_path, e);
                     }
                 }
             }
         }
 
-        Ok(())
+        failures.finish()
     }
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
@@ -951,11 +953,7 @@ fn parse_qwen_session(path: &Path) -> Result<Option<NormalizedConversation>> {
     let content = match read_capped(path) {
         Ok(Some(content)) => content,
         Ok(None) => {
-            tracing::warn!(
-                path = %path.display(),
-                "qwen: session exceeds the scan size cap; skipping"
-            );
-            return Ok(None);
+            anyhow::bail!("qwen session {} exceeds the scan size cap", path.display());
         }
         Err(e) => {
             return Err(
@@ -1593,9 +1591,17 @@ mod tests {
 
         let connector = QwenConnector::new();
         let ctx = ScanContext::local_default(storage, None);
-        // Should not propagate error, just skip
-        let convs = connector.scan(&ctx).unwrap();
-        assert!(convs.is_empty());
+        fs::write(chats_dir.join("session-good.json"),
+            r#"{"sessionId":"good","messages":[{"type":"user","content":"Healthy"}]}"#,
+        ).unwrap();
+        let mut conversations = Vec::new();
+        let error = connector.scan_with_callback(&ctx, &mut |conv| {
+            conversations.push(conv);
+            Ok(())
+        }).unwrap_err();
+        assert!(error.to_string().contains("session-1731107950138-bad.json"));
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].messages[0].content, "Healthy");
     }
 
     #[test]

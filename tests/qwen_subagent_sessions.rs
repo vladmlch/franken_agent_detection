@@ -439,11 +439,22 @@ fn malformed_lines_recover_but_inconsistent_subagent_ownership_fails_closed() {
     bytes.extend(encode(&basic_records()[1..]));
     fs::write(&fixture.transcript, bytes).unwrap();
     assert_eq!(message_ids(&fixture.scan()[0]), ["user", "reply"]);
+    let assert_fails_closed = |path: &Path| {
+        let mut emitted = Vec::new();
+        let err = QwenConnector::new()
+            .scan_with_callback(&fixture.context(path), &mut |conv| {
+                emitted.push(conv);
+                Ok(())
+            })
+            .expect_err("inconsistent subagent ownership must remain retryable");
+        assert!(emitted.is_empty());
+        assert!(format!("{err:#}").contains(&path.display().to_string()));
+    };
     for replacement in [json!(null), json!("different-agent"), json!(42)] {
         let mut records = basic_records();
         records[1]["agentId"] = replacement;
         fs::write(&fixture.transcript, encode(&records)).unwrap();
-        assert!(fixture.scan().is_empty());
+        assert_fails_closed(&fixture.transcript);
     }
     for (field, value) in [
         ("isSidechain", json!(false)),
@@ -452,19 +463,14 @@ fn malformed_lines_recover_but_inconsistent_subagent_ownership_fails_closed() {
         let mut records = basic_records();
         records[1][field] = value;
         fs::write(&fixture.transcript, encode(&records)).unwrap();
-        assert!(fixture.scan().is_empty());
+        assert_fails_closed(&fixture.transcript);
     }
     let mut records = basic_records();
     records[0]["agentId"] = "same/id".into();
     records[1]["agentId"] = "same_id".into();
     let collided = fixture.transcript.with_file_name("agent-same_id.jsonl");
     fs::write(&collided, encode(&records)).unwrap();
-    assert!(
-        QwenConnector::new()
-            .scan(&fixture.context(&collided))
-            .unwrap()
-            .is_empty()
-    );
+    assert_fails_closed(&collided);
 }
 
 #[test]

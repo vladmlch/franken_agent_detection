@@ -1235,11 +1235,14 @@ fn scan_mixed_valid_and_invalid_conversation_files() {
         encryption_key: None,
     };
     let ctx = ScanContext::local_default(dir.path().to_path_buf(), None);
-    let convs = connector.scan(&ctx).unwrap();
-
-    assert_eq!(convs.len(), 1, "should extract only the valid conversation");
+    let mut convs = Vec::new();
+    let error = connector.scan_with_callback(&ctx, &mut |conv| {
+        convs.push(conv);
+        Ok(())
+    }).unwrap_err();
+    assert!(error.to_string().contains("bad.json"));
+    assert_eq!(convs.len(), 1, "healthy sources are emitted before the deferred error");
     assert_eq!(convs[0].messages[0].content, "Valid conversation");
-    crate::connectors::assert_discovery_covers_scan_sources(&connector, &ctx);
 }
 
 #[test]

@@ -15,13 +15,16 @@ use std::path::Path;
 
 use anyhow::{Result, anyhow};
 
+#[cfg(feature = "_sqlite-sync")]
 use super::sqlite_sync;
+#[cfg(feature = "_sqlite-sync")]
 use crate::types::NormalizedConversation;
 
 /// The F9 empty-store rule in streaming form: whether `path` is a valid but
 /// empty store that scans to `Ok` with no sessions (one debug line) instead
 /// of reaching the connector's read — the same skip
 /// [`collect_databases_checked`] applies before invoking `load`.
+#[cfg(feature = "_sqlite-sync")]
 pub fn skip_provably_empty_store(connector: &str, path: &Path) -> bool {
     if sqlite_sync::store_is_provably_empty(path) {
         tracing::debug!(
@@ -34,54 +37,108 @@ pub fn skip_provably_empty_store(connector: &str, path: &Path) -> bool {
     }
 }
 
-/// Streaming sibling of [`collect_databases_checked`] with the same F5
+const MAX_FAILURE_SAMPLES: usize = 8;
+
+/// Streaming sibling of `collect_databases_checked` with the same F5
 /// contract, for the store connectors whose `scan_with_source_boundaries`
 /// walks discovered sources (master's source-boundary scan): healthy
 /// sources still emit and completion hooks still fire while failures
-/// accumulate, and the scan finishes with the same error naming every
-/// unreadable store so the host keeps the watermark and retries. Devin's
-/// `devin/checked_scan.rs` accumulator (the F5 original, kept by master)
-/// has the identical contract with the connector name fixed to "Devin".
+/// accumulate, and the scan finishes with the first typed root error wrapped
+/// in a bounded summary naming failed paths so downstream recovery logic can
+/// still downcast `std::io::Error` while the host keeps the watermark and
+/// retries.
 pub struct ScanFailures {
     connector: &'static str,
-    failures: Vec<String>,
+    source_kind: &'static str,
+    first_error: Option<anyhow::Error>,
+    count: usize,
+    samples: Vec<String>,
+    omitted: usize,
 }
 
 impl ScanFailures {
+    #[allow(dead_code)]
     pub const fn new(connector: &'static str) -> Self {
         Self {
             connector,
-            failures: Vec::new(),
+            source_kind: "database",
+            first_error: None,
+            count: 0,
+            samples: Vec::new(),
+            omitted: 0,
         }
     }
 
-    pub fn record(&mut self, path: &Path, error: &anyhow::Error) {
+    /// File-backed connectors use the same deferred-error contract as stores.
+    pub const fn sources(connector: &'static str) -> Self {
+        Self {
+            connector,
+            source_kind: "source",
+            first_error: None,
+            count: 0,
+            samples: Vec::new(),
+            omitted: 0,
+        }
+    }
+
+    pub fn record(&mut self, path: &Path, error: impl Into<anyhow::Error>) {
+        let error = error.into();
         tracing::warn!(
-            "{} sqlite: failed to read {}: {error:#}",
+            "{}: failed to read {}: {error:#}",
             self.connector,
             path.display()
         );
-        self.failures.push(format!("{}: {error:#}", path.display()));
+        self.record_sample(path.display().to_string());
+        if self.first_error.is_none() {
+            self.first_error = Some(error);
+        }
     }
 
     /// Fold an already-formatted failure message (e.g. the Cursor targeted
     /// lookup's open failures) into the same end-of-scan error.
+    #[allow(dead_code)]
     pub fn push(&mut self, message: String) {
         tracing::warn!("{} sqlite: {message}", self.connector);
-        self.failures.push(message);
+        self.record_sample(message.clone());
+        if self.first_error.is_none() {
+            self.first_error = Some(anyhow!(message));
+        }
+    }
+
+    fn record_sample(&mut self, sample: String) {
+        self.count = self.count.saturating_add(1);
+        if self.samples.len() < MAX_FAILURE_SAMPLES {
+            self.samples.push(sample);
+        } else {
+            self.omitted = self.omitted.saturating_add(1);
+        }
     }
 
     pub fn finish(self) -> Result<()> {
-        if self.failures.is_empty() {
-            Ok(())
-        } else {
-            Err(anyhow!(
-                "{} scan incomplete: {} database(s) failed: {}",
+        let Some(error) = self.first_error else {
+            return Ok(());
+        };
+        let summary = if self.omitted > 0 {
+            format!(
+                "{} scan incomplete: {} {}(s) failed: {} (+{} more omitted)",
                 self.connector,
-                self.failures.len(),
-                self.failures.join("; ")
-            ))
-        }
+                self.count,
+                self.source_kind,
+                self.samples.join("; "),
+                self.omitted
+            )
+        } else {
+            format!(
+                "{} scan incomplete: {} {}(s) failed: {}",
+                self.connector,
+                self.count,
+                self.source_kind,
+                self.samples.join("; ")
+            )
+        };
+        // Attach the bounded summary as outer context so `downcast_ref::<io::Error>()`
+        // and `.chain().find_map(...)` still resolve the actual typed root error.
+        Err(error.context(summary))
     }
 
     /// Verify that a symlink at `path` resolves to an accessible target via
@@ -101,7 +158,7 @@ impl ScanFailures {
                     std::io::ErrorKind::PermissionDenied => "unreadable symlink target",
                     _ => "broken symlink target",
                 };
-                self.record(path, &anyhow!("{reason}: {error}"));
+                self.record(path, anyhow::Error::new(error).context(reason));
                 false
             }
         }
@@ -132,7 +189,15 @@ impl ScanFailures {
                 let path = error
                     .path()
                     .map_or_else(|| fallback_path.to_path_buf(), Path::to_path_buf);
-                self.record(&path, &anyhow::Error::new(error));
+                let typed = if error.io_error().is_some() {
+                    match error.into_io_error() {
+                        Some(io_error) => anyhow::Error::new(io_error),
+                        None => unreachable!("checked error.io_error().is_some()"),
+                    }
+                } else {
+                    anyhow::Error::new(error)
+                };
+                self.record(&path, typed);
                 None
             }
         }
@@ -149,20 +214,24 @@ impl ScanFailures {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 match std::fs::symlink_metadata(path) {
                     Ok(_) => {
-                        self.record(path, &anyhow!("dangling symlink: {error}"));
+                        self.record(path, anyhow::Error::new(error).context("dangling symlink"));
                     }
                     Err(lstat_error) if lstat_error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(lstat_error) => {
                         self.record(
                             path,
-                            &anyhow!("failed to inspect symlink metadata: {lstat_error}"),
+                            anyhow::Error::new(lstat_error)
+                                .context("failed to inspect symlink metadata"),
                         );
                     }
                 }
                 false
             }
             Err(error) => {
-                self.record(path, &anyhow!("failed to stat candidate path: {error}"));
+                self.record(
+                    path,
+                    anyhow::Error::new(error).context("failed to stat candidate path"),
+                );
                 false
             }
         }
@@ -197,6 +266,7 @@ pub fn walk_dir_entry_or_record_failure(
 /// empty-store matrix (0-byte, no-tables, schema drift, non-database) in
 /// one place. Silence `dead_code` for the non-test build accordingly.
 #[allow(dead_code)]
+#[cfg(feature = "_sqlite-sync")]
 pub fn collect_databases_checked<P: AsRef<Path>>(
     connector: &str,
     paths: impl IntoIterator<Item = P>,
@@ -239,6 +309,77 @@ pub fn collect_databases_checked<P: AsRef<Path>>(
 }
 
 #[cfg(test)]
+mod core_tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn preserves_typed_io_errors_and_bounds_failure_samples() {
+        for kind in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::FileTooLarge,
+        ] {
+            let mut failures = ScanFailures::sources("Codex");
+            failures.record(
+                Path::new("first.jsonl"),
+                anyhow::Error::new(io::Error::new(kind, "root failure"))
+                    .context("inner read context"),
+            );
+            failures.record(
+                Path::new("second.jsonl"),
+                anyhow::Error::new(io::Error::new(io::ErrorKind::Other, "later failure")),
+            );
+            let err = failures.finish().unwrap_err();
+            assert_eq!(err.downcast_ref::<io::Error>().map(io::Error::kind), Some(kind));
+            assert_eq!(
+                err.chain()
+                    .find_map(|cause| cause.downcast_ref::<io::Error>())
+                    .map(io::Error::kind),
+                Some(kind)
+            );
+            let rendered = format!("{err:#}");
+            assert!(rendered.contains("2 source(s) failed"));
+            assert!(rendered.contains("first.jsonl"));
+            assert!(rendered.contains("second.jsonl"));
+        }
+
+        let mut many = ScanFailures::sources("Test");
+        for idx in 0..20 {
+            many.record(
+                Path::new(&format!("source-{idx}.jsonl")),
+                anyhow!("error body {idx}"),
+            );
+        }
+        assert_eq!(many.count, 20);
+        assert_eq!(many.samples.len(), MAX_FAILURE_SAMPLES);
+        assert_eq!(many.omitted, 12);
+        let rendered = format!("{:#}", many.finish().unwrap_err());
+        assert!(rendered.contains("20 source(s) failed"));
+        assert!(rendered.contains("(+12 more omitted)"));
+        assert!(rendered.contains("source-0.jsonl"));
+        assert!(rendered.contains("source-7.jsonl"));
+        assert!(!rendered.contains("source-8.jsonl"));
+        assert!(!rendered.contains("error body 19"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_dir_error_preserves_io_error_kind() {
+        let mut failures = ScanFailures::sources("WalkTest");
+        let missing = Path::new("/nonexistent-path-for-checked-scan-test");
+        for item in walkdir::WalkDir::new(missing) {
+            assert!(failures.walk_dir_entry_or_record_failure(item, missing).is_none());
+        }
+        let err = failures.finish().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::NotFound)
+        );
+    }
+}
+
+#[cfg(all(test, feature = "_sqlite-sync"))]
 mod tests {
     use super::*;
     use anyhow::anyhow;
@@ -249,13 +390,13 @@ mod tests {
         assert!(ScanFailures::new("Crush").finish().is_ok());
 
         let mut failures = ScanFailures::new("Crush");
-        failures.record(Path::new("broken"), &anyhow!("node 7 vanished"));
-        failures.record(Path::new("gone"), &anyhow!("permission denied"));
+        failures.record(Path::new("broken"), anyhow!("node 7 vanished"));
+        failures.record(Path::new("gone"), anyhow!("permission denied"));
         let err = failures.finish().unwrap_err();
         let rendered = format!("{err:#}");
         assert_eq!(
             rendered,
-            "Crush scan incomplete: 2 database(s) failed: broken: node 7 vanished; gone: permission denied"
+            "Crush scan incomplete: 2 database(s) failed: broken; gone: node 7 vanished"
         );
     }
 

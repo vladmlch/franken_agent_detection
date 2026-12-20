@@ -635,7 +635,15 @@ fn malformed_lines_recover_but_mixed_and_managed_sessions_do_not_emit_partial_hi
     let mut foreign = text_record("foreign", Some("user"), "assistant", "Other session");
     foreign["sessionId"] = "another-session".into();
     let mixed = Fixture::new(&[text_record("user", None, "user", "Prefix"), foreign]);
-    assert!(mixed.scan().is_empty());
+    let mut mixed_emitted = Vec::new();
+    let mixed_err = QwenConnector::new()
+        .scan_with_callback(&mixed.context(&mixed.path), &mut |conv| {
+            mixed_emitted.push(conv);
+            Ok(())
+        })
+        .expect_err("mixed session IDs must remain a retryable source error");
+    assert!(mixed_emitted.is_empty());
+    assert!(format!("{mixed_err:#}").contains("mixed session IDs"));
     for subtype in ["managed_session_header_v1", "session_execution_engine"] {
         let managed = Fixture::new(&[
             text_record(
@@ -651,7 +659,15 @@ fn malformed_lines_recover_but_mixed_and_managed_sessions_do_not_emit_partial_hi
                 json!({ "engine": "managed" }),
             ),
         ]);
-        assert!(managed.scan().is_empty());
+        let mut managed_emitted = Vec::new();
+        let managed_err = QwenConnector::new()
+            .scan_with_callback(&managed.context(&managed.path), &mut |conv| {
+                managed_emitted.push(conv);
+                Ok(())
+            })
+            .expect_err("managed session transcripts must remain retryable");
+        assert!(managed_emitted.is_empty());
+        assert!(format!("{managed_err:#}").contains("managed session transcripts"));
     }
 }
 

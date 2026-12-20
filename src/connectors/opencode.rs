@@ -212,7 +212,7 @@ impl Connector for OpenCodeConnector {
                     // query OpenCode sessions from session") hid the engine
                     // error behind exports failing under a live writer (cass
                     // GH #519).
-                    failures.record(&db, &e);
+                    failures.record(&db, e);
                 }
             }
         }

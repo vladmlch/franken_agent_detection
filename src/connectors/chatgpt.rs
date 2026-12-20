@@ -444,7 +444,7 @@ impl ChatGptConnector {
     /// Parse a conversation file (JSON or encrypted data format)
     fn parse_conversation_file(
         &self,
-        path: &PathBuf,
+        path: &Path,
         _since_ts: Option<i64>,
         is_encrypted: bool,
     ) -> Result<Option<NormalizedConversation>> {
@@ -699,7 +699,7 @@ impl ChatGptConnector {
             external_id: conv_id,
             title,
             workspace: None, // ChatGPT doesn't have workspace concept
-            source_path: path.clone(),
+            source_path: path.to_path_buf(),
             started_at,
             ended_at,
             metadata: serde_json::json!({

@@ -123,10 +123,13 @@ impl Connector for OpenCodeConnector {
         // fall through to the "join opencode.db" branch and produce a
         // nonsense `/path/to/file.db/opencode.db` candidate.
         let mut db_candidates: Vec<PathBuf> = Vec::new();
-        if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
-            db_candidates.push(ctx.data_dir.clone());
-        } else if !ctx.data_dir.as_os_str().is_empty() {
-            db_candidates.push(ctx.data_dir.join("opencode.db"));
+        let allow_local_data_dir = ctx.scan_roots.iter().all(|root| root.origin.is_local());
+        if allow_local_data_dir {
+            if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
+                db_candidates.push(ctx.data_dir.clone());
+            } else if !ctx.data_dir.as_os_str().is_empty() {
+                db_candidates.push(ctx.data_dir.join("opencode.db"));
+            }
         }
 
         if !ctx.use_default_detection() {
@@ -228,7 +231,8 @@ impl Connector for OpenCodeConnector {
                 }
             }
         } else {
-            if ctx.data_dir.exists()
+            if allow_local_data_dir
+                && ctx.data_dir.exists()
                 && !path_is_excluded(&ctx.data_dir, &excluded_paths)
                 && looks_like_opencode_storage(&ctx.data_dir)
             {

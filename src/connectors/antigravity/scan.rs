@@ -206,16 +206,19 @@ impl AntigravityConnector {
             // are skipped by the scan. `CASS_ANTIGRAVITY_DATA_ROOT` keeps
             // precedence so CI redirection is unaffected.
             let d = &ctx.data_dir;
-            let env_override = env_path_nonempty("CASS_ANTIGRAVITY_DATA_ROOT").is_some();
+            let env_override = ctx.allow_local_default_stores
+                && env_path_nonempty("CASS_ANTIGRAVITY_DATA_ROOT").is_some();
             let looks_like_base =
                 d.join("brain").is_dir() || d.file_name().is_some_and(|n| n == "brain");
             if !env_override && looks_like_base {
                 vec![ScanRoot::local(d.clone())]
-            } else {
+            } else if ctx.allow_local_default_stores {
                 Self::base_roots()
                     .into_iter()
                     .map(ScanRoot::local)
                     .collect()
+            } else {
+                Vec::new()
             }
         } else {
             let mut explicit = Vec::new();

@@ -196,7 +196,9 @@ impl CursorConnector {
         if ctx.use_default_detection() {
             if Self::looks_like_base(&ctx.data_dir) {
                 roots.push(ScanRoot::local(ctx.data_dir.clone()));
-            } else if let Some(default_base) = Self::app_support_dir() {
+            } else if ctx.allow_local_default_stores
+                && let Some(default_base) = Self::app_support_dir()
+            {
                 roots.push(ScanRoot::local(default_base));
             }
         } else {

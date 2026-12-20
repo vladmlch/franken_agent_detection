@@ -222,7 +222,7 @@ impl QwenConnector {
                 || Self::looks_like_native_root(&ctx.data_dir)
             {
                 Self::append_qwen_roots(&mut roots, &ScanRoot::local(ctx.data_dir.clone()));
-            } else {
+            } else if ctx.allow_local_default_stores {
                 let root = Self::default_root();
                 if root.is_dir() {
                     roots.push(QwenSourceRoot {

@@ -265,6 +265,8 @@ impl DevinConnector {
                 for db in scoped {
                     candidates.push((ScanRoot::local(db.clone()), db));
                 }
+            } else if !ctx.allow_local_default_stores {
+                return candidates;
             } else if let Some(root) = env_path_nonempty(DEVIN_DATA_ROOT_ENV) {
                 for db in Self::collect_stores_under_root(&root) {
                     candidates.push((ScanRoot::local(db.clone()), db));

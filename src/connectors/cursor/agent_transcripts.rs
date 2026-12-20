@@ -52,14 +52,17 @@ impl CursorConnector {
     fn agent_scan_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut roots: Vec<ScanRoot> = if ctx.use_default_detection() {
             if Self::looks_like_base(&ctx.data_dir)
-                && env_path_nonempty("CASS_CURSOR_PROJECTS_ROOT").is_none()
+                && (!ctx.allow_local_default_stores
+                    || env_path_nonempty("CASS_CURSOR_PROJECTS_ROOT").is_none())
             {
                 vec![ScanRoot::local(ctx.data_dir.clone())]
-            } else {
+            } else if ctx.allow_local_default_stores {
                 Self::agent_projects_root()
                     .into_iter()
                     .map(ScanRoot::local)
                     .collect()
+            } else {
+                Vec::new()
             }
         } else {
             ctx.scan_roots.clone()

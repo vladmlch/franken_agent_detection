@@ -223,10 +223,13 @@ impl OpenCodeConnector {
 
     pub(super) fn sqlite_source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut db_candidates: Vec<ScanRoot> = Vec::new();
-        if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
-            db_candidates.push(ScanRoot::local(ctx.data_dir.clone()));
-        } else if !ctx.data_dir.as_os_str().is_empty() {
-            db_candidates.push(ScanRoot::local(ctx.data_dir.join("opencode.db")));
+        let allow_local_data_dir = ctx.scan_roots.iter().all(|root| root.origin.is_local());
+        if allow_local_data_dir {
+            if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
+                db_candidates.push(ScanRoot::local(ctx.data_dir.clone()));
+            } else if !ctx.data_dir.as_os_str().is_empty() {
+                db_candidates.push(ScanRoot::local(ctx.data_dir.join("opencode.db")));
+            }
         }
 
         if !ctx.use_default_detection() {
@@ -271,7 +274,10 @@ impl OpenCodeConnector {
                 }
             }
         } else {
-            if ctx.data_dir.exists() && looks_like_opencode_storage(&ctx.data_dir) {
+            if ctx.scan_roots.iter().all(|root| root.origin.is_local())
+                && ctx.data_dir.exists()
+                && looks_like_opencode_storage(&ctx.data_dir)
+            {
                 storage_roots.push(ScanRoot::local(ctx.data_dir.clone()));
             }
             for scan_root in &ctx.scan_roots {

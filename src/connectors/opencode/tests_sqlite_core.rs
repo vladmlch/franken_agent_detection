@@ -755,11 +755,16 @@ fn scan_finds_sqlite_db_when_data_dir_is_db_parent() {
     )
     .unwrap();
 
-    // Pass the parent directory (not the .db file itself). The scan root
-    // is remote so `allow_local_default_dbs` stays false: a local root
-    // would drag this machine's real opencode store into the result.
+    // Pass the parent directory (not the .db file itself) with an explicit
+    // local root and disabled ambient defaults so this machine's real
+    // opencode store is never probed.
     let connector = OpenCodeConnector::new();
-    let ctx = remote_scan_context(dir.path(), dir.path());
+    let ctx = ScanContext::with_roots(
+        dir.path().to_path_buf(),
+        vec![ScanRoot::local(dir.path().to_path_buf())],
+        None,
+    )
+    .without_local_default_stores();
     let convs = connector.scan(&ctx).unwrap();
     assert_eq!(convs.len(), 1);
     assert_eq!(convs[0].external_id.as_deref(), Some("sess-parent"));
@@ -805,12 +810,17 @@ fn scan_finds_sqlite_db_via_data_dir_even_with_explicit_scan_roots() {
     .unwrap();
 
     let connector = OpenCodeConnector::new();
-    let ctx = remote_scan_context(dir.path(), dir.path());
+    let ctx = ScanContext::with_roots(
+        dir.path().to_path_buf(),
+        vec![ScanRoot::local(dir.path().join("unrelated-root"))],
+        None,
+    )
+    .without_local_default_stores();
     let convs = connector.scan(&ctx).unwrap();
     assert_eq!(
         convs.len(),
         1,
-        "explicit scan_roots must still check ctx.data_dir for opencode.db"
+        "explicit local scan_roots must still check ctx.data_dir for opencode.db"
     );
     assert_eq!(convs[0].external_id.as_deref(), Some("sess-roots"));
 }
@@ -902,9 +912,14 @@ fn scan_accepts_data_dir_as_direct_db_file() {
     .unwrap();
 
     let connector = OpenCodeConnector::new();
-    // Pass the db file itself as data_dir; the remote root keeps the
-    // machine's real store out of the scan.
-    let ctx = remote_scan_context(&db_path, dir.path());
+    // Pass the db file itself as data_dir; keep ambient defaults disabled so
+    // the machine's real store stays out of the scan.
+    let ctx = ScanContext::with_roots(
+        db_path.clone(),
+        vec![ScanRoot::local(dir.path().join("unrelated-root"))],
+        None,
+    )
+    .without_local_default_stores();
     let convs = connector.scan(&ctx).unwrap();
     assert_eq!(convs.len(), 1);
     assert_eq!(convs[0].external_id.as_deref(), Some("sess-direct"));
@@ -1084,4 +1099,74 @@ fn hermetic_contexts_never_resolve_home_or_xdg_default_stores() {
     assert!(!OpenCodeConnector::allow_local_default_dbs(&default_ctx));
     assert!(OpenCodeConnector::sqlite_source_roots(&default_ctx).is_empty());
     assert!(OpenCodeConnector::storage_source_roots(&default_ctx).is_empty());
+}
+
+#[test]
+fn remote_scan_root_ignores_local_data_dir_db_and_storage() {
+    let dir = TempDir::new().unwrap();
+    let local_data = dir.path().join("local-data");
+    fs::create_dir_all(&local_data).unwrap();
+    let local_db = create_test_sqlite_db(&local_data);
+    let conn = open_test_connection(&local_db);
+    conn.execute_compat(
+        "INSERT INTO session (id, project_id, title, directory) VALUES ('sess-local', 'p', 'Local', '/local')",
+        &[],
+    )
+    .unwrap();
+    conn.execute_compat(
+        "INSERT INTO message (id, session_id, data) VALUES ('m-local', 'sess-local', '{\"role\":\"user\"}')",
+        &[],
+    )
+    .unwrap();
+    conn.execute_compat(
+        "INSERT INTO part (id, message_id, session_id, data) VALUES ('p-local', 'm-local', 'sess-local', '{\"type\":\"text\",\"text\":\"leaked\"}')",
+        &[],
+    )
+    .unwrap();
+    let local_storage = local_data.join("storage");
+    fs::create_dir_all(local_storage.join("session/p")).unwrap();
+    fs::create_dir_all(local_storage.join("message/sess-leg")).unwrap();
+    fs::create_dir_all(local_storage.join("part/m-leg")).unwrap();
+    fs::write(
+        local_storage.join("session/p/sess-leg.json"),
+        r#"{"id":"sess-leg","title":"Legacy local"}"#,
+    )
+    .unwrap();
+    fs::write(
+        local_storage.join("message/sess-leg/m-leg.json"),
+        r#"{"id":"m-leg","role":"user"}"#,
+    )
+    .unwrap();
+    fs::write(
+        local_storage.join("part/m-leg/p-leg.json"),
+        r#"{"id":"p-leg","type":"text","text":"leaked"}"#,
+    )
+    .unwrap();
+
+    let remote_root = dir.path().join("remote-mirror");
+    fs::create_dir_all(&remote_root).unwrap();
+    let connector = OpenCodeConnector::new();
+
+    for data_dir in [local_data.clone(), local_db, local_storage] {
+        for allow_local in [true, false] {
+            let mut ctx = remote_scan_context(&data_dir, &remote_root);
+            ctx.allow_local_default_stores = allow_local;
+            assert!(
+                OpenCodeConnector::sqlite_source_roots(&ctx)
+                    .iter()
+                    .all(|r| !r.path.starts_with(&local_data)),
+                "sqlite_source_roots leaked local data_dir (allow_local={allow_local}): {}",
+                data_dir.display()
+            );
+            assert!(
+                OpenCodeConnector::storage_source_roots(&ctx)
+                    .iter()
+                    .all(|r| !r.path.starts_with(&local_data)),
+                "storage_source_roots leaked local data_dir (allow_local={allow_local}): {}",
+                data_dir.display()
+            );
+            assert!(connector.discover_source_files(&ctx).unwrap().is_empty());
+            assert!(connector.scan(&ctx).unwrap().is_empty());
+        }
+    }
 }

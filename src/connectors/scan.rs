@@ -295,8 +295,7 @@ impl ScanContext {
     }
 
     /// Opt out of resolving default stores from the ambient `$HOME`/XDG
-    /// environment: connectors that consult this flag (opencode today)
-    /// never union their env-derived default stores into a scan or a
+    /// environment: connectors never union their env-derived default stores into a scan or a
     /// discovery pass. Hermetic test harnesses use this so in-process
     /// tests can never read the developer's real agent stores.
     #[must_use]

@@ -324,8 +324,10 @@ impl CodexConnector {
             if ctx.use_default_detection() {
                 if is_codex_dir {
                     vec![ScanRoot::local(ctx.data_dir.clone())]
-                } else {
+                } else if ctx.allow_local_default_stores {
                     vec![ScanRoot::local(Self::home())]
+                } else {
+                    Vec::new()
                 }
             } else {
                 let mut explicit = Vec::new();

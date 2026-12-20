@@ -88,10 +88,10 @@ impl Default for ChatGptConnector {
 
 impl ChatGptConnector {
     pub fn new() -> Self {
-        let encryption_key = Self::load_encryption_key();
+        let encryption_key = Self::load_encryption_key_from_env();
         if encryption_key.is_some() {
             tracing::info!(
-                "chatgpt encryption key loaded, encrypted conversations will be decrypted"
+                "chatgpt encryption key loaded from environment, encrypted conversations will be decrypted"
             );
         }
         Self { encryption_key }
@@ -111,8 +111,8 @@ impl ChatGptConnector {
         }
     }
 
-    /// Load encryption key from environment variable or key file
-    fn load_encryption_key() -> Option<[u8; KEY_SIZE]> {
+    /// Load encryption key from the explicit `CHATGPT_ENCRYPTION_KEY` env var.
+    fn load_encryption_key_from_env() -> Option<[u8; KEY_SIZE]> {
         // Try environment variable first (base64-encoded)
         if let Ok(key_b64) = dotenvy::var("CHATGPT_ENCRYPTION_KEY") {
             if let Ok(key_bytes) = BASE64_STANDARD.decode(key_b64.trim()) {
@@ -133,7 +133,14 @@ impl ChatGptConnector {
                 tracing::warn!("CHATGPT_ENCRYPTION_KEY is not valid base64");
             }
         }
+        None
+    }
 
+    /// Load encryption key from ambient `$HOME`/config key files.
+    ///
+    /// Only consulted when `ScanContext::allow_local_default_stores` is `true`
+    /// so hermetic scans never read the operator's real key file (XRP-006).
+    fn load_encryption_key_from_file() -> Option<[u8; KEY_SIZE]> {
         // Try key file
         let key_file_paths = [
             dirs::config_dir().map(|p| p.join("cass/chatgpt_key.bin")),
@@ -352,7 +359,9 @@ impl ChatGptConnector {
         let mut roots: Vec<ScanRoot> = if ctx.use_default_detection() {
             if Self::looks_like_base(&ctx.data_dir) {
                 vec![ScanRoot::local(ctx.data_dir.clone())]
-            } else if let Some(default_base) = Self::app_support_dir() {
+            } else if ctx.allow_local_default_stores
+                && let Some(default_base) = Self::app_support_dir()
+            {
                 vec![ScanRoot::local(default_base)]
             } else {
                 Vec::new()
@@ -372,8 +381,17 @@ impl ChatGptConnector {
         roots
     }
 
+    fn effective_encryption_key(&self, allow_local_default_stores: bool) -> Option<[u8; KEY_SIZE]> {
+        self.encryption_key.or_else(|| {
+            allow_local_default_stores
+                .then(Self::load_encryption_key_from_file)
+                .flatten()
+        })
+    }
+
     fn discover_sources(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
+        let encryption_key = self.effective_encryption_key(ctx.allow_local_default_stores);
         let mut out = Vec::new();
         for root in Self::source_roots(ctx) {
             if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
@@ -384,7 +402,7 @@ impl ChatGptConnector {
                 if path_is_excluded(&dir_path, &excluded_paths) {
                     continue;
                 }
-                if is_encrypted && self.encryption_key.is_none() {
+                if is_encrypted && encryption_key.is_none() {
                     continue;
                 }
                 for path in Self::conversation_files(&dir_path) {
@@ -410,8 +428,13 @@ impl ChatGptConnector {
     }
 
     /// Decrypt an encrypted conversation file
+    #[cfg(test)]
     fn decrypt_file(&self, data: &[u8]) -> Result<Vec<u8>> {
-        let key = self.encryption_key.ok_or_else(|| {
+        Self::decrypt_file_with_key(self.encryption_key, data)
+    }
+
+    fn decrypt_file_with_key(key: Option<[u8; KEY_SIZE]>, data: &[u8]) -> Result<Vec<u8>> {
+        let key = key.ok_or_else(|| {
             anyhow::anyhow!(
                 "No encryption key available. Set CHATGPT_ENCRYPTION_KEY env var or create key file."
             )
@@ -442,11 +465,22 @@ impl ChatGptConnector {
     }
 
     /// Parse a conversation file (JSON or encrypted data format)
+    #[cfg(test)]
     fn parse_conversation_file(
+        &self,
+        path: &Path,
+        since_ts: Option<i64>,
+        is_encrypted: bool,
+    ) -> Result<Option<NormalizedConversation>> {
+        self.parse_conversation_file_with_key(path, since_ts, is_encrypted, self.encryption_key)
+    }
+
+    fn parse_conversation_file_with_key(
         &self,
         path: &Path,
         _since_ts: Option<i64>,
         is_encrypted: bool,
+        encryption_key: Option<[u8; KEY_SIZE]>,
     ) -> Result<Option<NormalizedConversation>> {
         // Enforce the budget while reading, before decrypting or allocating
         // a second buffer. Ciphertext is binary and must not be UTF-8 decoded.
@@ -456,7 +490,7 @@ impl ChatGptConnector {
 
         // Decrypt if necessary
         let content = if is_encrypted {
-            let decrypted = self.decrypt_file(&content_bytes)?;
+            let decrypted = Self::decrypt_file_with_key(encryption_key, &content_bytes)?;
             String::from_utf8(decrypted).with_context(|| {
                 format!(
                     "decrypted content is not valid UTF-8 from {}",
@@ -866,6 +900,7 @@ impl Connector for ChatGptConnector {
     ) -> Result<()> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let roots = Self::source_roots(ctx);
+        let encryption_key = self.effective_encryption_key(ctx.allow_local_default_stores);
 
         for root in roots {
             if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
@@ -879,7 +914,7 @@ impl Connector for ChatGptConnector {
                     continue;
                 }
                 // Skip encrypted directories if we don't have a key
-                if is_encrypted && self.encryption_key.is_none() {
+                if is_encrypted && encryption_key.is_none() {
                     tracing::debug!(
                         path = %dir_path.display(),
                         "chatgpt skipping encrypted directory (no decryption key)"
@@ -908,7 +943,12 @@ impl Connector for ChatGptConnector {
                     }
                     ctx.tick();
 
-                    match self.parse_conversation_file(&path, ctx.since_ts, is_encrypted) {
+                    match self.parse_conversation_file_with_key(
+                        &path,
+                        ctx.since_ts,
+                        is_encrypted,
+                        encryption_key,
+                    ) {
                         Ok(Some(mut conv)) => {
                             root.apply_workspace_rewrite(&mut conv);
                             tracing::debug!(

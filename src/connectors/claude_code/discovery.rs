@@ -219,11 +219,13 @@ impl super::ClaudeCodeConnector {
         let mut roots: Vec<ScanRoot> = if ctx.use_default_detection() {
             if looks_like_root(&ctx.data_dir) {
                 vec![ScanRoot::local(ctx.data_dir.clone())]
-            } else {
+            } else if ctx.allow_local_default_stores {
                 Self::projects_root_candidates()
                     .into_iter()
                     .map(ScanRoot::local)
                     .collect()
+            } else {
+                Vec::new()
             }
         } else {
             ctx.scan_roots

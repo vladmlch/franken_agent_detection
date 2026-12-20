@@ -364,8 +364,10 @@ impl GeminiConnector {
         let mut roots: Vec<ScanRoot> = if ctx.use_default_detection() {
             if Self::looks_like_root(&ctx.data_dir) {
                 vec![ScanRoot::local(ctx.data_dir.clone())]
-            } else {
+            } else if ctx.allow_local_default_stores {
                 vec![ScanRoot::local(Self::root())]
+            } else {
+                Vec::new()
             }
         } else {
             let mut explicit = Vec::new();

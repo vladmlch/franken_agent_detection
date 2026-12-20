@@ -17,6 +17,7 @@ use super::{Connector, franken_detection_for_connector};
 use crate::types::{DetectionResult, NormalizedConversation};
 
 mod session;
+mod dependencies;
 #[cfg(test)]
 mod tests;
 mod title_db;
@@ -313,6 +314,13 @@ impl QoderConnector {
     }
 
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
+        Self::discover_sources_with_title_resolver(ctx, &qoder_title_database_for_path)
+    }
+
+    fn discover_sources_with_title_resolver(
+        ctx: &ScanContext,
+        resolve_title_db: &dyn Fn(&Path) -> Option<PathBuf>,
+    ) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut seen_files = HashSet::new();
         let mut out = Vec::new();
@@ -334,8 +342,14 @@ impl QoderConnector {
                 let is_subagent = Self::is_subagent_transcript_path(&path);
                 let sidecar = (!is_subagent)
                     .then(|| session_sidecar_path(&path))
-                    .flatten();
-                if !source_modified_since(&path, sidecar.as_deref(), ctx.since_ts) {
+                    .flatten()
+                    .filter(|sidecar| !path_is_excluded(sidecar, &excluded_paths));
+                let title_sources = if is_subagent { Vec::new() } else {
+                    dependencies::title_store_sources(ctx, &root, &path, &excluded_paths, resolve_title_db)
+                };
+                if !source_modified_since(&path, sidecar.as_deref(), ctx.since_ts)
+                    && !dependencies::modified_since(&title_sources, ctx.since_ts)
+                {
                     continue;
                 }
                 out.push(
@@ -363,6 +377,7 @@ impl QoderConnector {
                         .with_fs_metadata(),
                     );
                 }
+                out.extend(title_sources);
             }
         }
         Ok(out)
@@ -396,7 +411,7 @@ fn scan_qoder_with_title_resolver(
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
     let mut read_failures = SourceReadFailures::default();
     let mut task_cache: HashMap<PathBuf, TaskSidecarIndex> = HashMap::new();
-    let mut title_db_cache: HashMap<PathBuf, HashMap<String, String>> = HashMap::new();
+    let mut title_db_cache: HashMap<PathBuf, (Vec<DiscoveredSourceFile>, HashMap<String, String>)> = HashMap::new();
 
     for root in roots {
         if !root.path.exists() {
@@ -416,8 +431,14 @@ fn scan_qoder_with_title_resolver(
             let is_subagent = QoderConnector::is_subagent_transcript_path(&path);
             let sidecar = (!is_subagent)
                 .then(|| session_sidecar_path(&path))
-                .flatten();
-            if !source_modified_since(&path, sidecar.as_deref(), ctx.since_ts) {
+                .flatten()
+                .filter(|sidecar| !path_is_excluded(sidecar, excluded_paths));
+            let title_sources = if is_subagent { Vec::new() } else {
+                dependencies::title_store_sources(ctx, &root, &path, excluded_paths, resolve_title_db)
+            };
+            if !source_modified_since(&path, sidecar.as_deref(), ctx.since_ts)
+                && !dependencies::modified_since(&title_sources, ctx.since_ts)
+            {
                 continue;
             }
 
@@ -442,6 +463,10 @@ fn scan_qoder_with_title_resolver(
                     )
                     .with_fs_metadata()
                 });
+            // Only the primary transcript carries a ledger entry in host
+            // callers (required_sidecars are re-verified under its key).
+            // Asking hooks.should_scan() about title DB files would defeat
+            // incremental reuse and corrupt watcher primary tracking.
             if !hooks.should_scan(&discovered) {
                 tracing::debug!(
                     path = %path.display(),
@@ -505,17 +530,24 @@ fn scan_qoder_with_title_resolver(
                 if filtered.workspace.is_none() {
                     filtered.workspace = sidecar_meta.working_dir;
                 }
-                let db_title = if ctx.allow_local_default_stores && !root.origin.is_remote() {
+                let db_title = title_sources.first().and_then(|title_source| {
                     file_stem.as_deref().and_then(|stem| {
-                        let db_path = resolve_title_db(&path)?;
-                        let map = title_db_cache
-                            .entry(db_path.clone())
-                            .or_insert_with(|| load_qoder_title_map_from_db(&db_path));
-                        map.get(stem).cloned()
+                        let db_path = &title_source.source_path;
+                        let stale = title_db_cache.get(db_path).is_none_or(|(observed, _)| {
+                            dependencies::changed(observed, &title_sources)
+                        });
+                        if stale {
+                            title_db_cache.insert(
+                                db_path.clone(),
+                                (title_sources.clone(), load_qoder_title_map_from_db(db_path)),
+                            );
+                        }
+                        title_db_cache
+                            .get(db_path)
+                            .and_then(|(_, titles)| titles.get(stem))
+                            .cloned()
                     })
-                } else {
-                    None
-                };
+                });
                 let title = resolve_qoder_title(
                     db_title.as_deref(),
                     sidecar_meta.title.as_deref(),
@@ -560,7 +592,11 @@ fn scan_qoder_with_title_resolver(
             root.apply_workspace_rewrite(&mut conv);
             on_conversation(conv)?;
 
-            let changed = discovered.fs_metadata_changed()
+            let current_title_sources = if is_subagent { Vec::new() } else {
+                dependencies::title_store_sources(ctx, &root, &path, excluded_paths, resolve_title_db)
+            };
+            let changed = dependencies::changed(&title_sources, &current_title_sources)
+                || discovered.fs_metadata_changed()
                 || sidecar_discovered
                     .as_ref()
                     .is_some_and(DiscoveredSourceFile::fs_metadata_changed);
@@ -572,7 +608,7 @@ fn scan_qoder_with_title_resolver(
             } else {
                 hooks.complete(&SourceCompletion {
                     source: discovered,
-                    required_sidecars: sidecar_discovered.into_iter().collect(),
+                    required_sidecars: sidecar_discovered.into_iter().chain(title_sources).collect(),
                     conversations_emitted: 1,
                 })?;
             }

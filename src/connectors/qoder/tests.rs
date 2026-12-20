@@ -855,3 +855,193 @@ fn main_sqlite_title_store_precedence_and_hermeticity() {
         .unwrap();
     assert_eq!(hermetic_db_wins.title.as_deref(), Some("From sidecar"));
 }
+
+#[cfg(any(feature = "cursor", feature = "opencode", feature = "devin", feature = "qoder-sqlite"))]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn title_store_wal_drives_freshness_boundaries_and_exclusions() {
+    use crate::connectors::sqlite_sync::Connection;
+
+    let temp = TempDir::new().unwrap();
+    let projects = temp.path().join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    let id = "11111111-1111-4111-8111-111111111111";
+    let transcript = projects.join(format!("{id}.jsonl"));
+    fs::write(&transcript,
+        r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"Prompt"}}"#,
+    ).unwrap();
+    let db = temp.path().join("main.sqlite");
+    let writer = Connection::open(db.to_str().unwrap()).unwrap();
+    writer.execute("PRAGMA journal_mode = WAL;").unwrap();
+    writer.execute_batch(&format!(
+        "CREATE TABLE chat_sessions (session_id TEXT PRIMARY KEY, title TEXT);
+         INSERT INTO chat_sessions VALUES ('{id}', 'WAL title');"
+    )).unwrap();
+    let wal = temp.path().join("main.sqlite-wal");
+    let shm = temp.path().join("main.sqlite-shm");
+    assert!(wal.is_file());
+    for path in [&transcript, &db, &shm] {
+        if path.is_file() {
+            fs::OpenOptions::new().write(true).open(path).unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+        }
+    }
+    fs::OpenOptions::new().write(true).open(&wal).unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_760_000_000)).unwrap();
+    let ctx = ScanContext::with_roots(temp.path().join("state"), vec![ScanRoot::local(projects)], Some(1_750_000_000_000));
+    let resolve = |_: &Path| Some(db.clone());
+    let inventory = QoderConnector::discover_sources_with_title_resolver(&ctx, &resolve).unwrap();
+    assert!(inventory.iter().any(|source| source.source_path == db));
+    assert!(inventory.iter().any(|source| source.source_path == wal));
+    let mut conversations = Vec::new();
+    let mut completions = Vec::new();
+    let mut on_complete = |completion: &SourceCompletion| {
+        completions.push(completion.clone());
+        Ok(())
+    };
+    scan_qoder_with_title_resolver(&ctx, &[], &mut SourceScanHooks {
+        should_scan_source: None, on_source_complete: Some(&mut on_complete),
+    }, &resolve, &mut |conversation| { conversations.push(conversation); Ok(()) }).unwrap();
+    assert_eq!(conversations[0].title.as_deref(), Some("WAL title"));
+    assert!(completions[0].required_sidecars.iter().any(|source| source.source_path == db));
+    assert!(completions[0].required_sidecars.iter().any(|source| source.source_path == wal));
+
+    let mut full = ctx.clone();
+    full.since_ts = None;
+    let sidecar = transcript.with_file_name(format!("{id}-session.json"));
+    fs::write(&sidecar, r#"{"title":"Excluded sidecar"}"#).unwrap();
+    let mut excluded = Vec::new();
+    scan_qoder_with_title_resolver(&full, &[wal.clone(), sidecar], &mut SourceScanHooks::default(),
+        &resolve, &mut |conversation| { excluded.push(conversation); Ok(()) },
+    ).unwrap();
+    assert_eq!(excluded[0].title.as_deref(), Some("Prompt"));
+
+    let mut completed = 0;
+    let mut on_complete = |_: &SourceCompletion| { completed += 1; Ok(()) };
+    scan_qoder_with_title_resolver(&full, &[], &mut SourceScanHooks {
+        should_scan_source: None, on_source_complete: Some(&mut on_complete),
+    }, &resolve, &mut |_| {
+        fs::OpenOptions::new().write(true).open(&wal).unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_760_000_005)).unwrap();
+        Ok(())
+    }).unwrap();
+    assert_eq!(completed, 0, "changed title dependencies must withhold completion");
+}
+
+#[cfg(any(feature = "cursor", feature = "opencode", feature = "devin", feature = "qoder-sqlite"))]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn should_scan_targets_only_transcript_not_title_db_sidecars() {
+    use crate::connectors::sqlite_sync::Connection;
+
+    let temp = TempDir::new().unwrap();
+    let projects = temp.path().join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    let id = "22222222-2222-4222-8222-222222222222";
+    let transcript = projects.join(format!("{id}.jsonl"));
+    let sidecar = transcript.with_file_name(format!("{id}-session.json"));
+    fs::write(
+        &transcript,
+        r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"Prompt"}}"#,
+    )
+    .unwrap();
+    fs::write(&sidecar, r#"{"title":"Sidecar title"}"#).unwrap();
+
+    let db = temp.path().join("main.sqlite");
+    let writer = Connection::open(db.to_str().unwrap()).unwrap();
+    writer.execute("PRAGMA journal_mode = WAL;").unwrap();
+    writer
+        .execute_batch(&format!(
+            "CREATE TABLE chat_sessions (session_id TEXT PRIMARY KEY, title TEXT);
+             INSERT INTO chat_sessions VALUES ('{id}', 'DB title');"
+        ))
+        .unwrap();
+    let wal = temp.path().join("main.sqlite-wal");
+    let shm = temp.path().join("main.sqlite-shm");
+    assert!(wal.is_file());
+    let journal = temp.path().join("main.sqlite-journal");
+    fs::write(&journal, b"synthetic-journal").unwrap();
+
+    let ctx = ScanContext::with_roots(
+        temp.path().join("state"),
+        vec![ScanRoot::local(projects)],
+        None,
+    );
+    let resolve = |_: &Path| Some(db.clone());
+
+    let mut first_calls = Vec::new();
+    let mut should_scan = |source: &DiscoveredSourceFile| {
+        first_calls.push(source.source_path.clone());
+        true
+    };
+    let mut completions = Vec::new();
+    let mut on_complete = |completion: &SourceCompletion| {
+        completions.push(completion.clone());
+        Ok(())
+    };
+    let mut conversations = Vec::new();
+    scan_qoder_with_title_resolver(
+        &ctx,
+        &[],
+        &mut SourceScanHooks {
+            should_scan_source: Some(&mut should_scan),
+            on_source_complete: Some(&mut on_complete),
+        },
+        &resolve,
+        &mut |conv| {
+            conversations.push(conv);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        first_calls,
+        vec![transcript.clone()],
+        "hooks.should_scan must only be called for transcript.jsonl"
+    );
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].source.source_path, transcript);
+    assert!(completions[0].required_sidecars.iter().any(|s| s.source_path == sidecar));
+    assert!(completions[0].required_sidecars.iter().any(|s| s.source_path == db));
+    assert!(completions[0].required_sidecars.iter().any(|s| s.source_path == wal));
+    assert!(completions[0].required_sidecars.iter().any(|s| s.source_path == journal));
+    if shm.is_file() {
+        assert!(completions[0].required_sidecars.iter().any(|s| s.source_path == shm));
+    }
+
+    // Simulate a host ledger that only keys entries by transcript.jsonl:
+    // unknown title DB paths return `true`, while unchanged transcript.jsonl
+    // returns `false`. Reuse must skip parsing and emitting completely.
+    let mut second_calls = Vec::new();
+    let mut should_scan = |source: &DiscoveredSourceFile| {
+        second_calls.push(source.source_path.clone());
+        source.source_path != transcript
+    };
+    let mut second_completions = 0;
+    let mut on_complete = |_: &SourceCompletion| {
+        second_completions += 1;
+        Ok(())
+    };
+    let mut second_conversations = Vec::new();
+    scan_qoder_with_title_resolver(
+        &ctx,
+        &[],
+        &mut SourceScanHooks {
+            should_scan_source: Some(&mut should_scan),
+            on_source_complete: Some(&mut on_complete),
+        },
+        &resolve,
+        &mut |conv| {
+            second_conversations.push(conv);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(second_calls, vec![transcript]);
+    assert!(
+        second_conversations.is_empty(),
+        "reused transcript must not be re-parsed or re-emitted"
+    );
+    assert_eq!(second_completions, 0);
+}

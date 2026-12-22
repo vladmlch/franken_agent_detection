@@ -311,25 +311,20 @@ impl QwenConnector {
                         .with_fs_metadata(),
                     );
                 }
-                if session_path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-                    && let Some(project_dir) = session_path.parent().and_then(Path::parent)
+                if let Some(config) = qwen_workspace_config_path(&session_path)
+                    && config.exists()
+                    && !path_is_excluded(&config, &excluded_paths)
                 {
-                    let config = project_dir.join("config.json");
-                    if config.exists() && !path_is_excluded(&config, &excluded_paths) {
-                        out.push(
-                            DiscoveredSourceFile::new(
-                                "qwen",
-                                &root,
-                                config,
-                                DiscoveredSourceRole::MetadataSidecar,
-                                false,
-                            )
-                            .with_fs_metadata(),
-                        );
-                    }
+                    out.push(
+                        DiscoveredSourceFile::new(
+                            "qwen",
+                            &root,
+                            config,
+                            DiscoveredSourceRole::MetadataSidecar,
+                            false,
+                        )
+                        .with_fs_metadata(),
+                    );
                 }
             }
         }
@@ -420,6 +415,13 @@ fn subagent_metadata_path(path: &Path) -> Option<PathBuf> {
     QwenConnector::is_subagent_session_file(path).then(|| path.with_extension("meta.json"))
 }
 
+/// The workspace config consulted by `infer_workspace` for a session path.
+/// It is a parse input even though it lives outside the session file, so it
+/// must participate in both freshness and dependency inventory.
+fn qwen_workspace_config_path(path: &Path) -> Option<PathBuf> {
+    Some(path.parent()?.parent()?.join("config.json"))
+}
+
 fn qwen_source_modified_since(
     path: &Path,
     since_ts: Option<i64>,
@@ -430,6 +432,11 @@ fn qwen_source_modified_since(
             !path_is_excluded(&metadata, excluded_paths)
                 && metadata.is_file()
                 && file_modified_since(&metadata, since_ts)
+        })
+        || qwen_workspace_config_path(path).is_some_and(|config| {
+            !path_is_excluded(&config, excluded_paths)
+                && config.is_file()
+                && file_modified_since(&config, since_ts)
         })
 }
 
@@ -1142,12 +1149,8 @@ fn parse_qwen_session_with_exclusions(
 /// Try to infer workspace from the session path or nearby files.
 /// Path pattern: `~/.qwen/tmp/<project-hash>/chats/session-*.json`
 fn infer_workspace(path: &Path, excluded_paths: &[PathBuf]) -> Option<PathBuf> {
-    // Go up to the project-hash directory (parent of "chats")
-    let chats_dir = path.parent()?;
-    let project_dir = chats_dir.parent()?;
-
     // Check for a config/workspace file in the project directory
-    let config_path = project_dir.join("config.json");
+    let config_path = qwen_workspace_config_path(path)?;
     if path_is_excluded(&config_path, excluded_paths) {
         return None;
     }
@@ -1616,6 +1619,82 @@ mod tests {
             Some(since_ms),
             &[metadata_path.parent().unwrap().to_path_buf()]
         ));
+    }
+
+    #[test]
+    fn config_json_drives_workspace_freshness_and_dependency_inventory() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let dir = TempDir::new().unwrap();
+        let qwen_root = dir.path().join(".qwen");
+        let project_dir = qwen_root.join("tmp").join("project-1");
+        let chats_dir = project_dir.join("chats");
+        fs::create_dir_all(&chats_dir).unwrap();
+        let transcript = chats_dir.join("session-2025-11-01-abcd.json");
+        fs::write(&transcript, r#"{"sessionId":"s","messages":[]}"#).unwrap();
+        let config = project_dir.join("config.json");
+        fs::write(&config, r#"{"workspace":"/work/project"}"#).unwrap();
+
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(10);
+        fs::File::open(&transcript)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        let since_ms = i64::try_from(
+            now.checked_sub(Duration::from_secs(5))
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        assert!(qwen_source_modified_since(&transcript, Some(since_ms), &[]));
+        assert!(!qwen_source_modified_since(
+            &transcript,
+            Some(since_ms),
+            std::slice::from_ref(&config)
+        ));
+
+        // Native JSONL normally carries `cwd` in its records. The freshness
+        // policy remains conservative and covers the same lexical project
+        // config path rather than splitting freshness rules by transcript encoding.
+        let native = qwen_root
+            .join("projects")
+            .join("project-1")
+            .join("chats")
+            .join("11111111-2222-3333-4444-555555555555.jsonl");
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        fs::write(
+            &native, "{}
+",
+        )
+        .unwrap();
+        fs::File::open(&native)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        let native_config = native
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("config.json");
+        fs::write(&native_config, r#"{"workspace":"/work/native"}"#).unwrap();
+        assert!(qwen_source_modified_since(&native, Some(since_ms), &[]));
+
+        let ctx = ScanContext::with_roots(
+            dir.path().join("cass-state"),
+            vec![ScanRoot::local(dir.path().to_path_buf())],
+            Some(since_ms),
+        );
+        let discovered = QwenConnector::new().discover_source_files(&ctx).unwrap();
+        assert!(
+            discovered
+                .iter()
+                .any(|source| source.source_path == transcript)
+        );
+        assert!(discovered.iter().any(|source| source.source_path == config));
     }
 
     #[test]

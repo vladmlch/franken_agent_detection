@@ -297,24 +297,45 @@ impl AntigravityConnector {
         out
     }
 
+    /// The descriptor file that currently contributes to this conversation's
+    /// subagent verdict, if the root-wide index contains one. Descriptors live
+    /// under the PARENT conversation (`brain/<parent>/.system_generated/
+    /// subagents/<child>.json`), so they are never discovered by looking only
+    /// inside the child's own transcript directory.
+    pub(super) fn descriptor_path_for_conversation(
+        conversation_dir: &Path,
+        descriptors: &HashMap<String, SubagentDescriptor>,
+    ) -> Option<PathBuf> {
+        let uuid = Self::conversation_uuid(conversation_dir)?;
+        descriptors
+            .get(&uuid)
+            .map(|descriptor| descriptor.path.clone())
+    }
+
     /// True when one of the conversation's non-excluded transcript variants
-    /// is newer than `since_ts`. Excluded paths are filtered out so an
-    /// excluded `transcript_full.jsonl`'s mtime cannot force rescan churn
-    /// when only `transcript.jsonl` is admitted.
+    /// or its verdict-changing descriptor is newer than `since_ts`. Excluded
+    /// paths are filtered out so an excluded `transcript_full.jsonl` or
+    /// descriptor cannot force rescan churn when only admitted inputs are read.
     pub(super) fn conversation_modified_since(
         conversation_dir: &Path,
         since_ts: Option<i64>,
         excluded_paths: &[PathBuf],
+        descriptor_path: Option<&Path>,
     ) -> bool {
         if since_ts.is_none() {
             return true;
         }
-        [
+        let transcript_fresh = [
             Self::transcript_path(conversation_dir),
             Self::transcript_full_path(conversation_dir),
         ]
         .iter()
-        .any(|path| !path_is_excluded(path, excluded_paths) && file_modified_since(path, since_ts))
+        .filter(|path| path.is_file())
+        .any(|path| !path_is_excluded(path, excluded_paths) && file_modified_since(path, since_ts));
+        transcript_fresh
+            || descriptor_path.is_some_and(|path| {
+                !path_is_excluded(path, excluded_paths) && file_modified_since(path, since_ts)
+            })
     }
 
     /// Read a transcript file into per-step JSON records, tolerating blank lines
@@ -549,13 +570,28 @@ pub(super) fn scan_antigravity_with_exclusions(
             if !seen.insert(dedupe_path_key(&conversation_dir)) {
                 continue;
             }
+            let descriptor_path = AntigravityConnector::descriptor_path_for_conversation(
+                &conversation_dir,
+                &descriptors,
+            );
             if !AntigravityConnector::conversation_modified_since(
                 &conversation_dir,
                 ctx.since_ts,
                 excluded_paths,
+                descriptor_path.as_deref(),
             ) {
                 continue;
             }
+            let descriptor_source = descriptor_path.as_ref().map(|path| {
+                DiscoveredSourceFile::new(
+                    AGENT_SLUG,
+                    &root,
+                    path.clone(),
+                    DiscoveredSourceRole::MetadataSidecar,
+                    true,
+                )
+                .with_fs_metadata()
+            });
             // Snapshot every usable transcript before parsing. The boundary
             // hooks are consulted on each candidate IN SELECTION ORDER only:
             // `should_scan` is stateful per source path (a CASS ledger
@@ -616,7 +652,7 @@ pub(super) fn scan_antigravity_with_exclusions(
                 // the sidecar fingerprint exists at admission time.
                 // Switching Antigravity to `SelfContained` in CASS would
                 // instead require offering the sidecars before parsing.
-                let sidecars: Vec<DiscoveredSourceFile> = discovered_candidates
+                let mut sidecars: Vec<DiscoveredSourceFile> = discovered_candidates
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| *i != idx)
@@ -625,6 +661,10 @@ pub(super) fn scan_antigravity_with_exclusions(
                         ..d.clone()
                     })
                     .collect();
+                // The descriptor is parse input even though it lives under
+                // the parent conversation: role/type/parent metadata cannot
+                // be certified complete without fingerprinting it.
+                sidecars.extend(descriptor_source.iter().cloned());
                 if !candidate.fs_metadata_changed()
                     && sidecars.iter().all(|d| !d.fs_metadata_changed())
                 {
@@ -654,6 +694,10 @@ pub(super) fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSource
         if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
             continue;
         }
+        // Discovery mirrors the scan's verdict inputs. In particular, a
+        // descriptor under a parent conversation is a dependency of the CHILD
+        // transcript even though it is outside that child's directory.
+        let (descriptors, _) = subagent_descriptor_index(&root.path, &excluded_paths);
         for conversation_dir in AntigravityConnector::conversation_dirs_checked(
             &root.path,
             &excluded_paths,
@@ -662,10 +706,15 @@ pub(super) fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSource
             if path_is_excluded(&conversation_dir, &excluded_paths) {
                 continue;
             }
+            let descriptor_path = AntigravityConnector::descriptor_path_for_conversation(
+                &conversation_dir,
+                &descriptors,
+            );
             if !AntigravityConnector::conversation_modified_since(
                 &conversation_dir,
                 ctx.since_ts,
                 &excluded_paths,
+                descriptor_path.as_deref(),
             ) {
                 continue;
             }
@@ -697,6 +746,21 @@ pub(super) fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSource
                     )
                     .with_fs_metadata(),
                 );
+            }
+
+            if let Some(descriptor) = descriptor_path {
+                if seen.insert(dedupe_path_key(&descriptor)) {
+                    out.push(
+                        DiscoveredSourceFile::new(
+                            AGENT_SLUG,
+                            &root,
+                            descriptor,
+                            DiscoveredSourceRole::MetadataSidecar,
+                            true,
+                        )
+                        .with_fs_metadata(),
+                    );
+                }
             }
 
             // The durable per-conversation SQLite database — the canonical source

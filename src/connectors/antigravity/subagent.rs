@@ -20,6 +20,7 @@ pub(super) struct SubagentDescriptor {
     parent: String,
     role: Option<String>,
     type_name: Option<String>,
+    pub(super) path: PathBuf,
 }
 
 /// Index `brain/<parent>/.system_generated/subagents/<child>.json` descriptors
@@ -92,6 +93,7 @@ pub(super) fn subagent_descriptor_index(
                 parent: parent.to_string(),
                 role,
                 type_name,
+                path: path.to_path_buf(),
             });
     }
     (index, complete)

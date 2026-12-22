@@ -803,6 +803,125 @@ fn descriptor_names_subagent_with_parent() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn descriptor_drives_incremental_freshness_discovery_and_completion() {
+    let dir = TempDir::new().unwrap();
+    let base = dir.path();
+    let parent = "55555555-5555-4555-8555-555555555555";
+    let child = "66666666-6666-4666-8666-666666666666";
+    ag_write_conversation(base, parent, &[ag_user_step("parent"), ag_assistant_step()]);
+    ag_write_conversation(base, child, &[ag_user_step("child"), ag_assistant_step()]);
+    let descriptor = base
+        .join("brain")
+        .join(parent)
+        .join(".system_generated")
+        .join("subagents")
+        .join(format!("{child}.json"));
+    fs::create_dir_all(descriptor.parent().unwrap()).unwrap();
+    fs::write(
+        &descriptor,
+        serde_json::json!({"subagentDescriptor": {"role": "researcher", "typeName": "research"}})
+            .to_string(),
+    )
+    .unwrap();
+
+    // Both transcripts are older than the incremental cursor. Only the
+    // verdict-changing descriptor is fresh, so only the child may rescan.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for uuid in [parent, child] {
+        set_file_mtime(
+            &base
+                .join("brain")
+                .join(uuid)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+            now.saturating_sub(7_200),
+        );
+    }
+    let since_ms = i64::try_from(now.saturating_sub(3_600) * 1_000).unwrap();
+    let ctx = ScanContext::with_roots(
+        base.to_path_buf(),
+        vec![ScanRoot::local(base.to_path_buf())],
+        Some(since_ms),
+    );
+
+    let discovered = AntigravityConnector::new()
+        .discover_source_files(&ctx)
+        .unwrap();
+    let descriptor_source = discovered
+        .iter()
+        .find(|source| source.source_path == descriptor)
+        .expect("incremental discovery must include the fresh descriptor");
+    assert_eq!(
+        descriptor_source.role,
+        DiscoveredSourceRole::MetadataSidecar
+    );
+    assert!(descriptor_source.required_for_reconstruction);
+    assert!(
+        discovered.iter().any(|source| {
+            source.source_path
+                == base
+                    .join("brain")
+                    .join(child)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl")
+        }),
+        "the child transcript must remain discoverable through descriptor freshness"
+    );
+    assert!(
+        !discovered.iter().any(|source| {
+            source.source_path
+                == base
+                    .join("brain")
+                    .join(parent)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl")
+        }),
+        "the unrelated stale parent transcript must remain filtered: {discovered:?}"
+    );
+
+    let mut completions = Vec::new();
+    let mut on_complete = |completion: &SourceCompletion| {
+        completions.push(completion.clone());
+        Ok(())
+    };
+    let mut convs = Vec::new();
+    scan_antigravity_with_exclusions(
+        &ctx,
+        &mut SourceScanHooks {
+            should_scan_source: None,
+            on_source_complete: Some(&mut on_complete),
+        },
+        &[],
+        &mut |conv| {
+            convs.push(conv);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(convs.len(), 1);
+    assert_eq!(convs[0].external_id.as_deref(), Some(child));
+    assert_eq!(
+        convs[0].metadata["subagent_role"],
+        serde_json::json!("researcher")
+    );
+    assert_eq!(completions.len(), 1);
+    assert!(
+        completions[0]
+            .required_sidecars
+            .iter()
+            .any(|source| source.source_path == descriptor),
+        "completion must fingerprint the descriptor that shaped the verdict"
+    );
+}
+
+#[test]
 fn prompt_reminder_names_subagent_parent() {
     let dir = TempDir::new().unwrap();
     let base = dir.path();

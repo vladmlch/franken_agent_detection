@@ -40,7 +40,8 @@
     clippy::redundant_closure_for_method_calls,
     clippy::too_many_lines,
     clippy::uninlined_format_args,
-    clippy::unreadable_literal
+    clippy::unreadable_literal,
+    clippy::useless_let_if_seq
 )]
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -149,14 +150,12 @@ fn analyze_mapping_graph<'a>(
     let mut active_rev = Vec::new();
 
     if let Some(current) = current_node {
-        if !mapping.contains_key(current) {
-            invalid_current_node = true;
-        } else {
+        if mapping.contains_key(current) {
             let mut seen = HashSet::new();
             let mut cursor = current.to_string();
             loop {
                 if !seen.insert(cursor.clone()) {
-                    cycle_node_ids.insert(cursor.clone());
+                    cycle_node_ids.insert(cursor);
                     break;
                 }
                 let Some(node) = mapping.get(&cursor) else {
@@ -171,6 +170,8 @@ fn analyze_mapping_graph<'a>(
                 }
                 cursor = parent.to_string();
             }
+        } else {
+            invalid_current_node = true;
         }
     }
     active_rev.reverse();
@@ -979,7 +980,7 @@ impl ChatGptConnector {
                                 "parent": node.get("parent"),
                                 "children": node.get("children"),
                                 "message_id": node.pointer("/message/id"),
-                                "is_active_branch": layout.map_or(false, |layout| layout.is_active_branch),
+                                "is_active_branch": layout.is_some_and(|layout| layout.is_active_branch),
                                 "active_branch_index": layout.and_then(|layout| layout.active_branch_index),
                                 "branch_order": layout.map(|layout| layout.branch_order),
                                 "branch_root_id": layout.and_then(|layout| layout.branch_root_id.clone()),

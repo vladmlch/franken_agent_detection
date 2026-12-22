@@ -308,6 +308,7 @@ fn collect_read_dir_entries_or_record_failures(
 /// Read one required directory while retaining both open and per-entry
 /// iteration failures for the final scan result. Broken symlink entries are
 /// skipped after being recorded, matching [`checked_walk`].
+#[cfg(any(feature = "devin", test))]
 pub fn read_dir_entries_or_record_failure(
     failures: &mut ScanFailures,
     path: &Path,
@@ -342,7 +343,7 @@ pub fn read_dir_optional_entries_or_record_failure(
 /// Whether an unrecognized explicit root exhibits an I/O failure that a scan
 /// must surface. Root recognition normally inspects content shape, but an
 /// unreadable directory cannot prove that shape; admitting it lets the checked
-/// walk/read_dir layer record the retryable error instead of silently treating
+/// `walk/read_dir` layer record the retryable error instead of silently treating
 /// the explicit root as unrelated. Plain absence is not an error.
 #[allow(dead_code)]
 pub fn explicit_root_has_io_failure(path: &Path) -> bool {

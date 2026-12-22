@@ -185,7 +185,7 @@ pub(crate) fn read_capped_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>>
 }
 
 /// Wrap a streaming reader in the shared scan byte budget.
-pub(crate) fn capped_scan_reader<R: std::io::Read>(reader: R) -> capped::CappedReader<R> {
+pub(crate) const fn capped_scan_reader<R: std::io::Read>(reader: R) -> capped::CappedReader<R> {
     capped::CappedReader::new(reader, MAX_SCAN_FILE_BYTES)
 }
 

@@ -8,7 +8,7 @@ use super::MAX_SCAN_FILE_BYTES;
 /// Counting reader wrapper that fails as soon as more than `limit` bytes are
 /// consumed. Unlike `read_capped_bytes`, this preserves streaming parsing for
 /// large newline-oriented formats while enforcing the same byte budget.
-pub(crate) struct CappedReader<R> {
+pub struct CappedReader<R> {
     inner: R,
     limit: u64,
     bytes_read: u64,

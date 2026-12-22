@@ -254,13 +254,13 @@ fn unreadable_store_directories_keep_healthy_sibling_sources() {
 
     fn assert_case(
         connector: &dyn Connector,
-        scan_root: PathBuf,
-        state: PathBuf,
+        scan_root: &Path,
+        state: &Path,
         locked_dir: &Path,
         bad_name: &str,
     ) {
         let _restore = Restore(locked_dir);
-        let ctx = context(&scan_root, &state);
+        let ctx = context(scan_root, state);
         let (conversations, result) = scan_collect(connector, &ctx);
         let error = result.expect_err("an unreadable sibling directory must fail the scan");
         let rendered = format!("{error:#}");
@@ -280,8 +280,8 @@ fn unreadable_store_directories_keep_healthy_sibling_sources() {
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
     assert_case(
         &QwenConnector::new(),
-        qwen_root(temp.path()),
-        temp.path().join("state"),
+        &qwen_root(temp.path()),
+        &temp.path().join("state"),
         &locked,
         "session-bad.json",
     );
@@ -294,8 +294,8 @@ fn unreadable_store_directories_keep_healthy_sibling_sources() {
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
     assert_case(
         &GeminiConnector::new(),
-        gemini_root(temp.path()),
-        temp.path().join("state"),
+        &gemini_root(temp.path()),
+        &temp.path().join("state"),
         &locked,
         "session-bad.json",
     );
@@ -311,8 +311,8 @@ fn unreadable_store_directories_keep_healthy_sibling_sources() {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         assert_case(
             &ChatGptConnector::new(),
-            temp.path().to_path_buf(),
-            temp.path().join("state"),
+            temp.path(),
+            &temp.path().join("state"),
             &locked,
             "bad.json",
         );

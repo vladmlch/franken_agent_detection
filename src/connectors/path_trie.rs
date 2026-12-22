@@ -7,15 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// A mapping entry stored at trie nodes.
 #[derive(Debug, Clone)]
 struct TrieMapping {
-    /// Target path prefix to rewrite to.
-    to: Box<str>,
-    /// Optional agent filter (None = applies to all).
-    agents: Option<Vec<String>>,
+    mapping: PathMapping,
 }
 
 impl TrieMapping {
     fn applies_to_agent(&self, agent: Option<&str>) -> bool {
-        match (&self.agents, agent) {
+        match (&self.mapping.agents, agent) {
             (None, _) => true,
             (Some(_), None) => false,
             (Some(agents), Some(a)) => agents
@@ -25,11 +22,11 @@ impl TrieMapping {
     }
 }
 
-/// Trie node for path component matching.
+/// Trie node for exact path-prefix matching.
 #[derive(Debug, Default)]
 struct PathTrieNode {
-    /// Children indexed by path component.
-    children: HashMap<Box<str>, Self>,
+    /// Children indexed by the next byte of the exact source prefix.
+    children: HashMap<u8, Self>,
     /// Mappings at this node (multiple mappings can share a prefix with different agent filters).
     mappings: Vec<TrieMapping>,
 }
@@ -64,23 +61,20 @@ impl PathTrie {
         trie
     }
 
-    /// Split a path into components, handling both Unix and Windows separators.
-    fn split_path(path: &str) -> Vec<&str> {
-        path.split(['/', '\\']).filter(|s| !s.is_empty()).collect()
-    }
-
     /// Insert a path mapping into the trie.
     pub fn insert(&mut self, from: &str, to: &str, agents: Option<Vec<String>>) {
-        let components = Self::split_path(from);
         let mut current = &mut self.root;
 
-        for component in components {
-            current = current.children.entry(component.into()).or_default();
+        for byte in from.bytes() {
+            current = current.children.entry(byte).or_default();
         }
 
         current.mappings.push(TrieMapping {
-            to: to.into(),
-            agents,
+            mapping: PathMapping {
+                from: from.to_string(),
+                to: to.to_string(),
+                agents,
+            },
         });
     }
 
@@ -89,54 +83,37 @@ impl PathTrie {
     pub fn lookup(&self, path: &str, agent: Option<&str>) -> String {
         self.lookup_count.fetch_add(1, Ordering::Relaxed);
 
-        let components = Self::split_path(path);
+        // Every rewrite rule that can match `path` is an exact byte prefix of
+        // it. Keep the nodes along that prefix walk, then inspect them from
+        // longest to shortest. This is the same ordering as the linear
+        // implementation's stable descending-length sort: equal-length rules
+        // can only collide at the same node, where insertion order is
+        // preserved, and a rule whose boundary check fails falls through to
+        // the next applicable rule instead of being rewritten incorrectly.
+        let mut prefix_nodes = vec![&self.root];
         let mut current = &self.root;
-        let mut best_match: Option<(&TrieMapping, usize)> = None;
-
-        // Check root-level mappings (empty prefix)
-        for mapping in &current.mappings {
-            if mapping.applies_to_agent(agent) {
-                best_match = Some((mapping, 0));
-            }
-        }
-
-        // Walk the trie as deep as possible, tracking the deepest matching mapping
-        for (depth, component) in components.iter().enumerate() {
-            match current.children.get(*component) {
+        for byte in path.bytes() {
+            match current.children.get(&byte) {
                 Some(child) => {
                     current = child;
-                    let current_depth = depth + 1;
-
-                    for mapping in &current.mappings {
-                        if mapping.applies_to_agent(agent) {
-                            best_match = Some((mapping, current_depth));
-                        }
-                    }
+                    prefix_nodes.push(current);
                 }
                 None => break,
             }
         }
 
-        // Apply the best match if found
-        if let Some((mapping, depth)) = best_match {
-            self.hit_count.fetch_add(1, Ordering::Relaxed);
-
-            let remaining: Vec<&str> = components.into_iter().skip(depth).collect();
-            if remaining.is_empty() {
-                return mapping.to.to_string();
+        for node in prefix_nodes.iter().rev() {
+            for candidate in &node.mappings {
+                if candidate.applies_to_agent(agent)
+                    && let Some(rewritten) = candidate.mapping.apply(path)
+                {
+                    self.hit_count.fetch_add(1, Ordering::Relaxed);
+                    return rewritten;
+                }
             }
-
-            let sep = if path.contains('\\') { '\\' } else { '/' };
-            let remainder = remaining.join(&sep.to_string());
-
-            if mapping.to.ends_with('/') || mapping.to.ends_with('\\') {
-                format!("{}{}", mapping.to, remainder)
-            } else {
-                format!("{}{}{}", mapping.to, sep, remainder)
-            }
-        } else {
-            path.to_string()
         }
+
+        path.to_string()
     }
 
     /// Get lookup statistics for observability.
@@ -158,6 +135,147 @@ impl PathTrie {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connectors::scan::ScanRoot;
+    use std::path::PathBuf;
+
+    fn linear_lookup(mappings: &[PathMapping], path: &str, agent: Option<&str>) -> String {
+        let mut root = ScanRoot::local(PathBuf::from("/"));
+        for mapping in mappings {
+            root = root.with_mapping(mapping.clone());
+        }
+        root.rewrite_workspace_linear(path, agent)
+    }
+
+    fn strings_up_to(max_len: usize) -> Vec<String> {
+        let atoms = ["/", "\\", "a"];
+        let mut out = vec![String::new()];
+        let mut level = vec![String::new()];
+        for _ in 0..max_len {
+            let mut next = Vec::new();
+            for prefix in &level {
+                for atom in atoms {
+                    next.push(format!("{prefix}{atom}"));
+                }
+            }
+            out.extend(next.iter().cloned());
+            level = next;
+        }
+        out
+    }
+
+    #[test]
+    fn path_trie_matches_linear_on_counterexample_table() {
+        let mapping_sets: Vec<Vec<PathMapping>> = vec![
+            vec![PathMapping::new("", "/root")],
+            vec![PathMapping::new("/", "/root")],
+            vec![
+                PathMapping::new("/a", "/bad"),
+                PathMapping::new("/", "/root"),
+            ],
+            vec![
+                PathMapping::new("/a//b", "/double"),
+                PathMapping::new("/a/b", "/single"),
+            ],
+            vec![
+                PathMapping::new("/a/", "/trailing-from"),
+                PathMapping::new("/a", "/plain"),
+            ],
+            vec![
+                PathMapping::new("/dup", "/first"),
+                PathMapping::new("/dup", "/second"),
+            ],
+            vec![
+                PathMapping::with_agents("/dup", "/claude", vec!["claude_code".to_string()]),
+                PathMapping::with_agents("/dup", "/codex", vec!["codex".to_string()]),
+                PathMapping::new("/dup", "/fallback"),
+                PathMapping::new("/dup/deep", "/deep-fallback"),
+            ],
+            vec![
+                PathMapping::new("C:\\Users\\remote", "D:\\local"),
+                PathMapping::new("C:\\Users\\remote\\", "D:\\local-trailing"),
+            ],
+        ];
+        let paths = [
+            "",
+            "/",
+            "\\",
+            "a",
+            "a/",
+            "a\\",
+            "a/b",
+            "a\\b",
+            "ab",
+            "/ab",
+            "/a",
+            "/a/",
+            "/a//",
+            "/a/b",
+            "/a\\b",
+            "//a/b",
+            "/a//b/c",
+            "/a/b/c/",
+            "/dup",
+            "/dup/",
+            "/dup/deep",
+            "/dup/deep/x",
+            "relative/path",
+            "C:\\Users\\remote\\project\\file.rs",
+            "C:\\Users\\remote/project\\mixed",
+            "/unicode/✓/path",
+        ];
+        let agents = [None, Some("claude_code"), Some("codex"), Some("other")];
+
+        for mappings in &mapping_sets {
+            let trie = PathTrie::from_mappings(mappings);
+            for path in paths {
+                for agent in agents {
+                    assert_eq!(
+                        trie.lookup(path, agent),
+                        linear_lookup(mappings, path, agent),
+                        "trie and linear differ for mappings {mappings:?}, path {path:?}, agent {agent:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn path_trie_matches_linear_over_generated_separator_prefix_matrix() {
+        let prefixes = strings_up_to(2);
+        let inputs = strings_up_to(3);
+        let targets = ["/target", "/target/", "D:\\target", "D:\\target\\"];
+
+        for from in &prefixes {
+            for target in targets {
+                let mappings = vec![PathMapping::new(from, target)];
+                let trie = PathTrie::from_mappings(&mappings);
+                for path in &inputs {
+                    assert_eq!(
+                        trie.lookup(path, None),
+                        linear_lookup(&mappings, path, None),
+                        "single-rule mismatch: from={from:?}, target={target:?}, path={path:?}"
+                    );
+                }
+            }
+        }
+
+        for first_from in &prefixes {
+            for second_from in &prefixes {
+                let mappings = vec![
+                    PathMapping::new(first_from, "/first"),
+                    PathMapping::new(second_from, "/second"),
+                ];
+                let trie = PathTrie::from_mappings(&mappings);
+                for path in &inputs {
+                    assert_eq!(
+                        trie.lookup(path, None),
+                        linear_lookup(&mappings, path, None),
+                        "two-rule mismatch: first={first_from:?}, second={second_from:?}, path={path:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn path_trie_empty_lookup() {

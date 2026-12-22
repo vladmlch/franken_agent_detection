@@ -16,7 +16,7 @@
 //!
 //! The [`types`] module contains normalized types for representing agent conversations:
 //! - [`DetectionResult`] — always available
-//! - [`NormalizedConversation`], [`NormalizedMessage`], [`NormalizedSnippet`]
+//! - `NormalizedConversation`, `NormalizedMessage`, `NormalizedSnippet`
 //!   — available with the `connectors` feature
 
 #![forbid(unsafe_code)]

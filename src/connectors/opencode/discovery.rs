@@ -27,6 +27,7 @@ use super::OpenCodeConnector;
 use super::ids;
 use super::parts::session_has_updates;
 use crate::connectors::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+use crate::connectors::sqlite_dependencies::{sqlite_sidecar_paths, sqlite_sidecars_excluded};
 use crate::connectors::utils::{
     dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded,
 };
@@ -346,7 +347,9 @@ impl OpenCodeConnector {
                 continue;
             }
             let canonical = std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
-            if path_is_excluded(&canonical, excluded_paths) {
+            if path_is_excluded(&canonical, excluded_paths)
+                || sqlite_sidecars_excluded(&canonical, excluded_paths)
+            {
                 continue;
             }
             if !seen.insert(canonical) {
@@ -362,6 +365,20 @@ impl OpenCodeConnector {
                 )
                 .with_fs_metadata(),
             );
+            for (sidecar, required_for_reconstruction) in sqlite_sidecar_paths(&root.path) {
+                if sidecar.is_file() && seen.insert(sidecar.clone()) {
+                    out.push(
+                        DiscoveredSourceFile::new(
+                            "opencode",
+                            &root,
+                            sidecar,
+                            DiscoveredSourceRole::MetadataSidecar,
+                            required_for_reconstruction,
+                        )
+                        .with_fs_metadata(),
+                    );
+                }
+            }
         }
     }
 

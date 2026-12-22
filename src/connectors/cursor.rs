@@ -56,6 +56,7 @@ use anyhow::Result;
 
 // `ScanRoot` is also imported by `storage_roots` via `use super::ScanRoot;`.
 use super::scan::{DiscoveredSourceFile, ScanContext, ScanRoot};
+use super::sqlite_dependencies::{sqlite_sidecars_excluded, sqlite_sidecars_modified_since};
 use super::utils::{excluded_scan_paths_from_env, path_is_excluded};
 use super::{Connector, file_modified_since, franken_detection_for_connector};
 use crate::types::{DetectionResult, NormalizedConversation};
@@ -275,7 +276,9 @@ impl CursorConnector {
             }
 
             for db_path in Self::find_db_files_checked(&root.path, &mut failures) {
-                if path_is_excluded(&db_path, excluded_paths) {
+                if path_is_excluded(&db_path, excluded_paths)
+                    || sqlite_sidecars_excluded(&db_path, excluded_paths)
+                {
                     continue;
                 }
                 all_db_paths.push((root.clone(), db_path));
@@ -288,8 +291,12 @@ impl CursorConnector {
         let mut cross_db_evidence: Option<ComposerSubagentEvidence> = None;
 
         for (root, db_path) in &all_db_paths {
-            // Skip files not modified since last scan
-            if !file_modified_since(db_path, ctx.since_ts) {
+            // SQLite commits may live entirely in -wal or -journal, leaving
+            // the primary database file's mtime unchanged. Freshness is the
+            // union of every unexcluded companion and the container itself.
+            if !file_modified_since(db_path, ctx.since_ts)
+                && !sqlite_sidecars_modified_since(db_path, ctx.since_ts, excluded_paths)
+            {
                 continue;
             }
             if super::checked_scan::skip_provably_empty_store("Cursor", db_path) {

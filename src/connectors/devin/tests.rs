@@ -1,4 +1,5 @@
 use super::*;
+use crate::connectors::sqlite_dependencies::sqlite_sidecar_path as sidecar_path;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -584,15 +585,27 @@ fn source_boundary_completion_carries_the_live_wal() {
     assert_eq!(completion.source.source_path, db_path);
     assert_eq!(
         completion.required_sidecars.len(),
-        1,
-        "the -wal is the reuse evidence a WAL-only commit invalidates"
+        3,
+        "completion carries the full -wal/-shm/-journal lifecycle, including absent companions"
     );
-    let wal = &completion.required_sidecars[0];
-    assert_eq!(wal.source_path, wal_path);
+    let wal = completion
+        .required_sidecars
+        .iter()
+        .find(|source| source.source_path == wal_path)
+        .expect("the -wal is the reuse evidence a WAL-only commit invalidates");
     assert_eq!(wal.role, DiscoveredSourceRole::MetadataSidecar);
     assert!(wal.required_for_reconstruction);
     assert_eq!(wal.origin, completion.source.origin);
     assert_eq!(wal.scan_root, completion.source.scan_root);
+    for (suffix, required) in [("-shm", false), ("-journal", true)] {
+        let expected = sidecar_path(&db_path, suffix);
+        let sidecar = completion
+            .required_sidecars
+            .iter()
+            .find(|source| source.source_path == expected)
+            .unwrap_or_else(|| panic!("completion must track {suffix}"));
+        assert_eq!(sidecar.required_for_reconstruction, required);
+    }
 
     // Discovery lists the whole store bundle, so the host's pre-scan
     // dependency evidence covers the sidecars the completion names.

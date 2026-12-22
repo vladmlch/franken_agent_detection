@@ -195,6 +195,82 @@ fn scan_reads_a_state_vscdb_left_with_an_unusable_wal_index() {
     }
 }
 
+/// A WAL-only Cursor write leaves the primary `state.vscdb` mtime stale,
+/// but it must still make the store discoverable and scannable on an
+/// incremental pass. Discovery also exports the complete companion bundle
+/// so a host fingerprints the same bytes SQLite may read.
+#[test]
+fn wal_only_write_refreshes_discovery_and_incremental_scan() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("globalStorage").join("state.vscdb");
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let writer = create_test_db(&db_path);
+    let mode: String = writer
+        .query_row_map("PRAGMA journal_mode=wal;", &[], |row| {
+            row.get_typed::<String>(0)
+        })
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+    writer
+        .execute_compat(
+            "INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)",
+            params![
+                "composerData:wal-only-freshness",
+                r#"{"createdAt":1800000000000,"lastUpdatedAt":1800000000000,"text":"WAL-only Cursor row"}"#
+            ],
+        )
+        .unwrap();
+    let wal = sqlite_sidecar(&db_path, "-wal");
+    assert!(wal.is_file(), "live writer must leave a -wal");
+
+    // The main database file is stale relative to the incremental cursor;
+    // every committed byte for this row lives in the companion WAL.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&db_path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+        .unwrap();
+    assert!(!crate::connectors::file_modified_since(
+        &db_path,
+        Some(1_700_000_000_000)
+    ));
+
+    let ctx = ScanContext::with_roots(
+        tmp.path().join("cass-data"),
+        vec![ScanRoot::local(tmp.path().to_path_buf())],
+        Some(1_700_000_000_000),
+    )
+    .without_local_default_stores();
+    let connector = CursorConnector::new();
+    let discovered = connector.discover_source_files(&ctx).unwrap();
+    assert!(
+        discovered
+            .iter()
+            .any(|source| source.source_path == db_path)
+    );
+    let wal_source = discovered
+        .iter()
+        .find(|source| source.source_path == wal)
+        .expect("discovery must include the fresh -wal");
+    assert_eq!(
+        wal_source.role,
+        crate::connectors::scan::DiscoveredSourceRole::MetadataSidecar
+    );
+    assert!(wal_source.required_for_reconstruction);
+    assert!(
+        discovered
+            .iter()
+            .any(|source| source.source_path == sqlite_sidecar(&db_path, "-shm")),
+        "discovery must include the existing -shm wal-index"
+    );
+
+    let convs = connector.scan(&ctx).unwrap();
+    assert_eq!(convs.len(), 1, "fresh -wal must defeat stale db mtime");
+    assert_eq!(convs[0].messages[0].content, "WAL-only Cursor row");
+    drop(writer);
+}
+
 /// A store that fails to open for any other reason must surface as a
 /// scan error (cass F5 semantics), not a swallowed warn plus an
 /// Ok(0 conversations) scan.

@@ -56,6 +56,7 @@ mod tests_support;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use crate::connectors::sqlite_dependencies::sqlite_sidecars_excluded;
 use anyhow::Result;
 
 use super::scan::{DiscoveredSourceFile, ScanContext, ScanRoot};
@@ -229,7 +230,10 @@ impl Connector for OpenCodeConnector {
             // Canonicalize if possible so two routes to the same file are
             // still deduplicated (e.g. via symlink or `./`-prefixed path).
             let canonical = std::fs::canonicalize(&db).unwrap_or_else(|_| db.clone());
-            if path_is_excluded(&canonical, &excluded_paths) || !scanned_dbs.insert(canonical) {
+            if path_is_excluded(&canonical, &excluded_paths)
+                || sqlite_sidecars_excluded(&canonical, &excluded_paths)
+                || !scanned_dbs.insert(canonical)
+            {
                 continue;
             }
             if super::checked_scan::skip_provably_empty_store("OpenCode", &db) {

@@ -9,6 +9,9 @@ use super::CursorConnector;
 use super::storage_roots;
 use crate::connectors::file_modified_since;
 use crate::connectors::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+use crate::connectors::sqlite_dependencies::{
+    sqlite_sidecar_paths, sqlite_sidecars_excluded, sqlite_sidecars_modified_since,
+};
 use crate::connectors::utils::{dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded};
 
 impl CursorConnector {
@@ -248,25 +251,43 @@ impl CursorConnector {
                 continue;
             }
             for db_path in Self::find_db_files_checked(&root.path, &mut failures) {
-                if path_is_excluded(&db_path, &excluded_paths) {
+                if path_is_excluded(&db_path, &excluded_paths)
+                    || sqlite_sidecars_excluded(&db_path, &excluded_paths)
+                {
                     continue;
                 }
                 if !seen_files.insert(dedupe_path_key(&db_path)) {
                     continue;
                 }
-                if !file_modified_since(&db_path, ctx.since_ts) {
+                if !file_modified_since(&db_path, ctx.since_ts)
+                    && !sqlite_sidecars_modified_since(&db_path, ctx.since_ts, &excluded_paths)
+                {
                     continue;
                 }
                 out.push(
                     DiscoveredSourceFile::new(
                         "cursor",
                         &root,
-                        db_path,
+                        db_path.clone(),
                         DiscoveredSourceRole::SqliteDatabase,
                         true,
                     )
                     .with_fs_metadata(),
                 );
+                for (sidecar, required_for_reconstruction) in sqlite_sidecar_paths(&db_path) {
+                    if sidecar.is_file() && seen_files.insert(dedupe_path_key(&sidecar)) {
+                        out.push(
+                            DiscoveredSourceFile::new(
+                                "cursor",
+                                &root,
+                                sidecar,
+                                DiscoveredSourceRole::MetadataSidecar,
+                                required_for_reconstruction,
+                            )
+                            .with_fs_metadata(),
+                        );
+                    }
+                }
             }
         }
         // Cursor Agent transcripts (gh #306) — mirror scan_agent_transcripts so

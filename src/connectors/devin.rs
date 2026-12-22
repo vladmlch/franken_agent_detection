@@ -53,6 +53,11 @@ use super::scan::{
     SourceScanHooks,
 };
 #[cfg(feature = "devin")]
+use super::sqlite_dependencies::{
+    dependency_sources_changed, sqlite_sidecar_paths, sqlite_sidecar_source,
+    sqlite_sidecars_excluded,
+};
+#[cfg(feature = "devin")]
 use super::sqlite_sync::{
     Connection, ConnectionExt, Row, RowExt, open_read_only_with_snapshot_fallback, params,
 };
@@ -87,18 +92,6 @@ const MAX_CHAIN_DEPTH: usize = 50_000;
 /// size marker so one giant payload cannot dominate a message.
 #[cfg(feature = "devin")]
 const MAX_TOOL_ARGUMENTS_BYTES: usize = 32 * 1024;
-
-/// The `-wal`/`-shm` sibling of a store file (`sessions.db` ->
-/// `sessions.db-wal`). A live store's truth spans the whole bundle, and a
-/// WAL-only commit never touches the primary file.
-#[cfg(feature = "devin")]
-fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
-    let mut name = db
-        .file_name()
-        .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
-    name.push_str(suffix);
-    db.with_file_name(name)
-}
 
 pub struct DevinConnector;
 
@@ -337,6 +330,7 @@ impl DevinConnector {
             .filter(|(root, db)| {
                 !path_is_excluded(&root.path, &excluded_paths)
                     && !path_is_excluded(db, &excluded_paths)
+                    && !sqlite_sidecars_excluded(db, &excluded_paths)
             })
             .flat_map(|(root, db)| {
                 let mut sources = vec![
@@ -354,8 +348,7 @@ impl DevinConnector {
                 // untouched, so the sidecars observed here are the reuse
                 // evidence that still sees it — the same discovery contract
                 // the shelley connector keeps for its SQLite stores.
-                for (suffix, required_for_reconstruction) in [("-wal", true), ("-shm", false)] {
-                    let sidecar = sidecar_path(&db, suffix);
+                for (sidecar, required_for_reconstruction) in sqlite_sidecar_paths(&db) {
                     if sidecar.is_file() {
                         sources.push(
                             DiscoveredSourceFile::new(
@@ -1111,6 +1104,7 @@ impl Connector for DevinConnector {
         hooks: &mut SourceScanHooks<'_>,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        let excluded_paths = excluded_scan_paths_from_env()?;
         let sources = Self::discover_sources(ctx)?;
         // Local fix (cass review 2026-11-02, F5): failures reach the host.
         let mut failures = checked_scan::ScanFailures::new();
@@ -1132,18 +1126,18 @@ impl Connector for DevinConnector {
                 continue;
             }
             ctx.tick();
+            if sqlite_sidecars_excluded(&source.source_path, &excluded_paths) {
+                continue;
+            }
             // A WAL-only commit (how the live CLI appends a turn) appends
-            // frames to the -wal without touching the primary file, so the
-            // -wal observed here — built exactly like discovery — is the
+            // frames to the -wal without touching the primary file. Observe
+            // the complete SQLite companion lifecycle before parsing so both
+            // present companions and absence-to-appearance transitions are
             // completion evidence that must invalidate a future skip.
-            let wal = sidecar_path(&source.source_path, "-wal");
-            let wal_discovered = wal.is_file().then(|| {
-                let mut sidecar = source.clone();
-                sidecar.source_path = wal;
-                sidecar.role = DiscoveredSourceRole::MetadataSidecar;
-                sidecar.required_for_reconstruction = true;
-                sidecar.with_fs_metadata()
-            });
+            let sidecars_before: Vec<_> = sqlite_sidecar_paths(&source.source_path)
+                .into_iter()
+                .map(|(path, required)| sqlite_sidecar_source(&source, path, required))
+                .collect();
             match Self::extract_store(&source.source_path, ctx.since_ts) {
                 Ok(extraction) => {
                     let DevinExtraction {
@@ -1165,10 +1159,12 @@ impl Connector for DevinConnector {
                         on_conversation(conv)?;
                         conversations_emitted += 1;
                     }
+                    let sidecars_after: Vec<_> = sqlite_sidecar_paths(&source.source_path)
+                        .into_iter()
+                        .map(|(path, required)| sqlite_sidecar_source(&source, path, required))
+                        .collect();
                     let changed = source.fs_metadata_changed()
-                        || wal_discovered
-                            .as_ref()
-                            .is_some_and(DiscoveredSourceFile::fs_metadata_changed);
+                        || dependency_sources_changed(&sidecars_before, &sidecars_after);
                     // Fail closed: a damaged chain means this store was only
                     // partially reconstructed even when sibling sessions in it
                     // were healthy. Emit those siblings, but never certify the
@@ -1176,7 +1172,7 @@ impl Connector for DevinConnector {
                     if conversations_emitted > 0 && !changed && !chain_integrity_failed {
                         hooks.complete(&SourceCompletion {
                             source,
-                            required_sidecars: wal_discovered.into_iter().collect(),
+                            required_sidecars: sidecars_before,
                             conversations_emitted,
                         })?;
                     }

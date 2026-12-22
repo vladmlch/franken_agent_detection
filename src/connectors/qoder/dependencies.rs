@@ -137,32 +137,6 @@ pub(super) fn modified_since(sources: &[DiscoveredSourceFile], since: Option<i64
         .any(|source| file_modified_since(&source.source_path, since))
 }
 
-fn is_absent(path: &Path) -> bool {
-    matches!(
-        std::fs::symlink_metadata(path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    )
-}
-
-fn source_changed(before: &DiscoveredSourceFile, after: &DiscoveredSourceFile) -> bool {
-    if before.source_path != after.source_path {
-        return true;
-    }
-    // Absent -wal/-journal entries are kept in required_sidecars so hosts can
-    // record {"absent": true} and invalidate cache hits if a sidecar appears.
-    // Treating absence-to-absence as unchanged lets hooks.complete() run.
-    if before.size_bytes.is_none() && before.modified_at_ms.is_none() {
-        return after.size_bytes.is_some()
-            || after.modified_at_ms.is_some()
-            || !is_absent(&before.source_path);
-    }
-    before.fs_metadata_changed()
-}
-
 pub(super) fn changed(before: &[DiscoveredSourceFile], after: &[DiscoveredSourceFile]) -> bool {
-    before.len() != after.len()
-        || before
-            .iter()
-            .zip(after.iter())
-            .any(|(before_source, after_source)| source_changed(before_source, after_source))
+    crate::connectors::sqlite_dependencies::dependency_sources_changed(before, after)
 }

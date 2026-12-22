@@ -297,6 +297,15 @@ fn acp_source_boundary_completion_carries_live_wal() {
         .expect("acp completion must carry -wal sidecar");
     assert_eq!(wal_sidecar.role, DiscoveredSourceRole::MetadataSidecar);
     assert!(wal_sidecar.required_for_reconstruction);
+    let journal_path = db_path.with_file_name(format!("{stem}.db-journal"));
+    let journal_sidecar = completions[0]
+        .required_sidecars
+        .iter()
+        .find(|s| s.source_path == journal_path)
+        .expect("acp completion must track even an absent -journal");
+    assert!(journal_sidecar.required_for_reconstruction);
+    assert_eq!(journal_sidecar.size_bytes, None);
+    assert_eq!(journal_sidecar.modified_at_ms, None);
 
     let discovered = connector.discover_source_files(&ctx).expect("discover");
     assert!(discovered.iter().any(|s| s.source_path == db_path));

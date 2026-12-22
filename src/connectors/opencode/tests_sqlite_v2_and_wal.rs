@@ -35,7 +35,7 @@ use super::tests_support::{
     write_part, write_session,
 };
 use crate::connectors::Connector;
-use crate::connectors::scan::{ScanContext, ScanRoot};
+use crate::connectors::scan::{DiscoveredSourceRole, ScanContext, ScanRoot};
 use crate::connectors::sqlite_sync::{ConnectionExt, RowExt, params};
 use crate::types::Origin;
 
@@ -1140,6 +1140,44 @@ fn create_wal_mode_sqlite_db(dir: &Path) -> PathBuf {
         "the writer must leave a `-shm` wal-index behind"
     );
     db_path
+}
+
+/// Discovery must export the complete SQLite companion bundle beside an
+/// OpenCode store. The WAL may contain the only bytes changed since the
+/// host's last scan, and the SHM proves which recovery artifact SQLite may
+/// consult while reading that WAL.
+#[test]
+fn discovery_exports_wal_and_shm_sidecars_for_sqlite_stores() {
+    let dir = TempDir::new().unwrap();
+    let db_path = create_wal_mode_sqlite_db(dir.path());
+    let ctx = remote_scan_context(dir.path(), dir.path());
+
+    let discovered = OpenCodeConnector::new()
+        .discover_source_files(&ctx)
+        .unwrap();
+    let db = discovered
+        .iter()
+        .find(|source| source.source_path == db_path)
+        .expect("discovery must include opencode.db");
+    assert_eq!(db.role, DiscoveredSourceRole::SqliteDatabase);
+    assert!(db.required_for_reconstruction);
+
+    let wal = discovered
+        .iter()
+        .find(|source| source.source_path == sqlite_sidecar(&db_path, "-wal"))
+        .expect("discovery must include opencode.db-wal");
+    assert_eq!(wal.role, DiscoveredSourceRole::MetadataSidecar);
+    assert!(wal.required_for_reconstruction);
+
+    let shm = discovered
+        .iter()
+        .find(|source| source.source_path == sqlite_sidecar(&db_path, "-shm"))
+        .expect("discovery must include opencode.db-shm");
+    assert_eq!(shm.role, DiscoveredSourceRole::MetadataSidecar);
+    assert!(
+        !shm.required_for_reconstruction,
+        "-shm is rebuildable evidence, not required reconstruction input"
+    );
 }
 
 /// Leave the `-shm` wal-index in one of the states a crashed writer can:

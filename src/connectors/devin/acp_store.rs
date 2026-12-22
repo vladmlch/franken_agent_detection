@@ -12,11 +12,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
+use super::super::sqlite_dependencies::sqlite_sidecars_modified_since;
 use super::super::sqlite_sync::{
     Connection, ConnectionExt, RowExt, open_read_only_with_snapshot_fallback, params,
 };
 use super::super::utils::{file_modified_since, parse_timestamp, unwrap_skill_invocations};
-use super::{assign_message_indices, bound_tool_arguments, first_user_line_title, sidecar_path};
+use super::{assign_message_indices, bound_tool_arguments, first_user_line_title};
 use crate::types::{NormalizedConversation, NormalizedInvocation, NormalizedMessage};
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
@@ -142,9 +143,8 @@ pub fn extract_acp_store(
     if let Some(since) = since_ts {
         let recent = overall_max_ts.map_or_else(
             || {
-                let wal = sidecar_path(db_path, "-wal");
                 file_modified_since(db_path, Some(since))
-                    || (wal.is_file() && file_modified_since(&wal, Some(since)))
+                    || sqlite_sidecars_modified_since(db_path, Some(since), &[])
             },
             |max_ts| max_ts >= since,
         );
@@ -1018,5 +1018,47 @@ mod tests {
         let far_future_ms = 4_102_444_800_000;
         let gated = extract_acp_store(&db, Some(far_future_ms)).expect("extract gated");
         assert!(gated.is_empty());
+    }
+
+    #[test]
+    fn since_ts_observes_sqlite_sidecars_when_messages_lack_timestamps() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let dir = TempDir::new().expect("tempdir");
+        let db = dir.path().join("aaaa-bbbb.db");
+        let conn = Connection::open(db.to_string_lossy().as_ref()).expect("open db");
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE messages (position INTEGER PRIMARY KEY, kind TEXT, payload TEXT);
+             INSERT INTO messages VALUES (0, 'user_message', '{\"kind\":\"user_message\",\"content\":\"hello\"}');",
+        )
+        .expect("seed db");
+        drop(conn);
+
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(10);
+        std::fs::File::open(&db)
+            .expect("open db for mtime")
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .expect("age db");
+        let mut shm_raw = db.as_os_str().to_os_string();
+        shm_raw.push("-shm");
+        let shm = PathBuf::from(shm_raw);
+        std::fs::write(&shm, b"reshuffled wal-index evidence").expect("write shm");
+
+        let since_ms = i64::try_from(
+            now.checked_sub(Duration::from_secs(5))
+                .expect("recent time")
+                .duration_since(UNIX_EPOCH)
+                .expect("after epoch")
+                .as_millis(),
+        )
+        .expect("mtime fits i64");
+        let convs = extract_acp_store(&db, Some(since_ms)).expect("extract through shm freshness");
+        assert_eq!(
+            convs.len(),
+            1,
+            "a sidecar-only update must keep the store fresh"
+        );
     }
 }

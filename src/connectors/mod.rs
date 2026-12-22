@@ -23,6 +23,7 @@ pub mod scan;
 // SQLite connectors share one checked-scan collector so a store that
 // cannot be read fails the scan instead of hiding.
 pub(crate) mod checked_scan;
+pub(crate) mod sqlite_dependencies;
 // Internal synchronous `rusqlite` facade shared by every `*-sqlite`
 // connector feature (see connectors/sqlite_sync.rs); `_sqlite-sync` alone
 // builds it without the connector modules.

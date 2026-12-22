@@ -7,19 +7,15 @@
 //! can retain absent companions whose later appearance invalidates reuse.
 
 use std::path::Path;
-#[cfg(feature = "_sqlite-sync")]
 use std::path::PathBuf;
 
-#[cfg(feature = "_sqlite-sync")]
 use super::file_modified_since;
 use super::scan::DiscoveredSourceFile;
-#[cfg(feature = "_sqlite-sync")]
 use super::utils::path_is_excluded;
 
 /// SQLite companion suffixes and whether they are required to reconstruct
 /// committed content. `-shm` is a rebuildable index, so it is freshness and
 /// change evidence rather than required reconstruction input.
-#[cfg(feature = "_sqlite-sync")]
 pub const SQLITE_SIDECARS: [(&str, bool); 3] =
     [("-wal", true), ("-shm", false), ("-journal", true)];
 
@@ -27,7 +23,6 @@ pub const SQLITE_SIDECARS: [(&str, bool); 3] =
 /// resolves a symlinked database and looks for companions beside the target,
 /// so dependency inventory must do the same rather than watching siblings of
 /// the symlink spelling.
-#[cfg(feature = "_sqlite-sync")]
 pub fn sqlite_sidecar_path(db: &Path, suffix: &str) -> PathBuf {
     let container = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
     let mut raw = container.as_os_str().to_os_string();
@@ -36,7 +31,6 @@ pub fn sqlite_sidecar_path(db: &Path, suffix: &str) -> PathBuf {
 }
 
 /// All sidecar paths in stable lifecycle order, whether present or absent.
-#[cfg(feature = "_sqlite-sync")]
 pub fn sqlite_sidecar_paths(db: &Path) -> Vec<(PathBuf, bool)> {
     SQLITE_SIDECARS
         .into_iter()
@@ -49,7 +43,6 @@ pub fn sqlite_sidecar_paths(db: &Path) -> Vec<(PathBuf, bool)> {
 /// only fills metadata for a path it can stat; therefore the metadata fields
 /// must be reset before observing a sidecar whose absence is itself lifecycle
 /// evidence.
-#[cfg(feature = "_sqlite-sync")]
 pub fn sqlite_sidecar_source(
     primary: &DiscoveredSourceFile,
     path: PathBuf,
@@ -67,7 +60,6 @@ pub fn sqlite_sidecar_source(
 /// Whether any companion in the SQLite dependency bundle is excluded. When
 /// this is true the whole store must be skipped: the SQLite engine, not the
 /// connector, decides which companions it opens during recovery and reads.
-#[cfg(feature = "_sqlite-sync")]
 pub fn sqlite_sidecars_excluded(db: &Path, excluded_paths: &[PathBuf]) -> bool {
     sqlite_sidecar_paths(db)
         .iter()
@@ -75,7 +67,6 @@ pub fn sqlite_sidecars_excluded(db: &Path, excluded_paths: &[PathBuf]) -> bool {
 }
 
 /// Whether any existing, unexcluded companion was modified since `since_ts`.
-#[cfg(feature = "_sqlite-sync")]
 pub fn sqlite_sidecars_modified_since(
     db: &Path,
     since_ts: Option<i64>,

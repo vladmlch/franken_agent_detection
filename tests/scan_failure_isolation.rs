@@ -349,3 +349,44 @@ fn unreadable_explicit_roots_are_reported_instead_of_disappearing() {
         "unreadable root error must name the root: {error:#}"
     );
 }
+
+const QWEN_DEFAULT_CHILD_ROOT: &str = "FAD_QWEN_DEFAULT_CHILD_ROOT";
+
+#[test]
+fn qwen_dangling_default_root_child() {
+    let Some(root) = std::env::var_os(QWEN_DEFAULT_CHILD_ROOT).map(PathBuf::from) else {
+        return;
+    };
+    let ctx = ScanContext::local_default(root.join("state"), None);
+    let error = QwenConnector::new()
+        .scan(&ctx)
+        .expect_err("a dangling implicit Qwen root must remain retryable");
+    assert!(
+        format!("{error:#}").contains("dangling-qwen"),
+        "error must name the implicit root: {error:#}"
+    );
+}
+
+#[test]
+fn qwen_dangling_default_root_is_reported_instead_of_disappearing() {
+    let temp = TempDir::new().unwrap();
+    let link = temp.path().join("dangling-qwen");
+    std::os::unix::fs::symlink(temp.path().join("missing-target"), &link).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "qwen_dangling_default_root_child", "--nocapture"])
+        .env(QWEN_DEFAULT_CHILD_ROOT, temp.path())
+        .env("QWEN_RUNTIME_DIR", &link)
+        .env_remove("QWEN_HOME")
+        .output()
+        .expect("spawn qwen dangling-default-root child");
+    assert!(
+        output.status.success(),
+        "child failed
+stdout:
+{}
+stderr:
+{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

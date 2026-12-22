@@ -55,14 +55,16 @@ use super::scan::{
 #[cfg(feature = "devin")]
 use super::sqlite_dependencies::{
     dependency_sources_changed, sqlite_sidecar_paths, sqlite_sidecar_source,
-    sqlite_sidecars_excluded,
+    sqlite_sidecars_excluded, sqlite_sidecars_modified_since,
 };
 #[cfg(feature = "devin")]
 use super::sqlite_sync::{
     Connection, ConnectionExt, Row, RowExt, open_read_only_with_snapshot_fallback, params,
 };
 #[cfg(feature = "devin")]
-use super::utils::{env_path_nonempty, path_is_excluded, unwrap_skill_invocations};
+use super::utils::{
+    env_path_nonempty, file_modified_since, path_is_excluded, unwrap_skill_invocations,
+};
 #[cfg(feature = "devin")]
 use crate::types::{NormalizedInvocation, NormalizedMessage};
 
@@ -331,6 +333,8 @@ impl DevinConnector {
                 !path_is_excluded(&root.path, &excluded_paths)
                     && !path_is_excluded(db, &excluded_paths)
                     && !sqlite_sidecars_excluded(db, &excluded_paths)
+                    && (file_modified_since(db, ctx.since_ts)
+                        || sqlite_sidecars_modified_since(db, ctx.since_ts, &excluded_paths))
             })
             .flat_map(|(root, db)| {
                 let mut sources = vec![

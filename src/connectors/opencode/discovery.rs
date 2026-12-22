@@ -27,9 +27,12 @@ use super::OpenCodeConnector;
 use super::ids;
 use super::parts::session_has_updates;
 use crate::connectors::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
-use crate::connectors::sqlite_dependencies::{sqlite_sidecar_paths, sqlite_sidecars_excluded};
+use crate::connectors::sqlite_dependencies::{
+    sqlite_sidecar_paths, sqlite_sidecars_excluded, sqlite_sidecars_modified_since,
+};
 use crate::connectors::utils::{
-    dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded,
+    dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, file_modified_since,
+    path_is_excluded,
 };
 
 impl OpenCodeConnector {
@@ -353,6 +356,11 @@ impl OpenCodeConnector {
                 continue;
             }
             if !seen.insert(canonical) {
+                continue;
+            }
+            if !file_modified_since(&root.path, ctx.since_ts)
+                && !sqlite_sidecars_modified_since(&root.path, ctx.since_ts, excluded_paths)
+            {
                 continue;
             }
             out.push(

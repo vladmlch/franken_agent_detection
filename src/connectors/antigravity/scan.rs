@@ -16,6 +16,9 @@ use crate::connectors::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
+use crate::connectors::sqlite_dependencies::{
+    sqlite_sidecar_paths, sqlite_sidecars_excluded, sqlite_sidecars_modified_since,
+};
 use crate::connectors::utils::{
     dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded,
 };
@@ -332,7 +335,13 @@ impl AntigravityConnector {
         .iter()
         .filter(|path| path.is_file())
         .any(|path| !path_is_excluded(path, excluded_paths) && file_modified_since(path, since_ts));
+        let sqlite_fresh = Self::sibling_db_path(conversation_dir).is_some_and(|db| {
+            !path_is_excluded(&db, excluded_paths)
+                && (file_modified_since(&db, since_ts)
+                    || sqlite_sidecars_modified_since(&db, since_ts, excluded_paths))
+        });
         transcript_fresh
+            || sqlite_fresh
             || descriptor_path.is_some_and(|path| {
                 !path_is_excluded(path, excluded_paths) && file_modified_since(path, since_ts)
             })
@@ -766,17 +775,34 @@ pub(super) fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSource
             // The durable per-conversation SQLite database — the canonical source
             // of truth worth mirroring, though we read the transcript instead.
             if let Some(db) = AntigravityConnector::sibling_db_path(&conversation_dir) {
-                if !path_is_excluded(&db, &excluded_paths) && seen.insert(dedupe_path_key(&db)) {
-                    out.push(
-                        DiscoveredSourceFile::new(
-                            AGENT_SLUG,
-                            &root,
-                            db,
-                            DiscoveredSourceRole::SqliteDatabase,
-                            false,
-                        )
-                        .with_fs_metadata(),
-                    );
+                if !path_is_excluded(&db, &excluded_paths)
+                    && !sqlite_sidecars_excluded(&db, &excluded_paths)
+                    && seen.insert(dedupe_path_key(&db))
+                {
+                    let db_source = DiscoveredSourceFile::new(
+                        AGENT_SLUG,
+                        &root,
+                        db.clone(),
+                        DiscoveredSourceRole::SqliteDatabase,
+                        false,
+                    )
+                    .with_fs_metadata();
+                    out.push(db_source);
+                    for (sidecar, required) in sqlite_sidecar_paths(&db) {
+                        if (required || sidecar.is_file()) && seen.insert(dedupe_path_key(&sidecar))
+                        {
+                            out.push(
+                                DiscoveredSourceFile::new(
+                                    AGENT_SLUG,
+                                    &root,
+                                    sidecar,
+                                    DiscoveredSourceRole::MetadataSidecar,
+                                    required,
+                                )
+                                .with_fs_metadata(),
+                            );
+                        }
+                    }
                 }
             }
         }

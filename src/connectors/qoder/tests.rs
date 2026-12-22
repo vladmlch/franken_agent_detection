@@ -1234,12 +1234,16 @@ fn checkpointed_title_store_tracks_absent_wal_and_journal_in_required_sidecars()
     let inventory = QoderConnector::discover_sources_with_title_resolver(&ctx, &resolve).unwrap();
     assert!(inventory.iter().any(|s| s.source_path == db));
     assert!(
-        !inventory.iter().any(|s| s.source_path == wal),
-        "discover_source_files must omit absent -wal"
+        inventory
+            .iter()
+            .any(|s| s.source_path == wal && s.size_bytes.is_none() && s.modified_at_ms.is_none()),
+        "discover_source_files must carry absent -wal lifecycle evidence"
     );
     assert!(
-        !inventory.iter().any(|s| s.source_path == journal),
-        "discover_source_files must omit absent -journal"
+        inventory.iter().any(|s| s.source_path == journal
+            && s.size_bytes.is_none()
+            && s.modified_at_ms.is_none()),
+        "discover_source_files must carry absent -journal lifecycle evidence"
     );
 
     let mut completions = Vec::new();
@@ -1372,6 +1376,75 @@ fn discover_sources_emits_shared_title_database_only_once() {
         inventory.iter().filter(|s| s.source_path == wal).count(),
         1,
         "shared main.sqlite-wal must be emitted once across 3 transcripts"
+    );
+}
+
+#[cfg(all(
+    unix,
+    any(
+        feature = "cursor",
+        feature = "opencode",
+        feature = "devin",
+        feature = "qoder-sqlite"
+    )
+))]
+#[test]
+fn symlinked_title_store_watches_and_excludes_canonical_sidecars() {
+    use crate::connectors::sqlite_sync::Connection;
+
+    let temp = TempDir::new().unwrap();
+    let projects = temp.path().join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    let transcript = projects.join("55555555-5555-4555-8555-555555555555.jsonl");
+    fs::write(
+        &transcript,
+        r#"{"type":"user","message":{"role":"user","content":"Prompt"}}"#,
+    )
+    .unwrap();
+
+    let real_dir = temp.path().join("real-store");
+    fs::create_dir_all(&real_dir).unwrap();
+    let real_db = real_dir.join("real.sqlite");
+    let writer = Connection::open(real_db.to_str().unwrap()).unwrap();
+    writer
+        .execute_batch("CREATE TABLE chat_sessions (session_id TEXT PRIMARY KEY, title TEXT);")
+        .unwrap();
+    drop(writer);
+    let linked_db = temp.path().join("main.sqlite");
+    std::os::unix::fs::symlink(&real_db, &linked_db).unwrap();
+    let canonical_wal = real_dir.join("real.sqlite-wal");
+    fs::write(&canonical_wal, b"wal").unwrap();
+    let spelling_wal = temp.path().join("main.sqlite-wal");
+
+    let ctx = ScanContext::with_roots(
+        temp.path().join("state"),
+        vec![ScanRoot::local(projects.clone())],
+        None,
+    );
+    let root = ScanRoot::local(projects);
+    let transcript_path = transcript.clone();
+    let resolve = |_: &Path| Some(linked_db.clone());
+    let sources =
+        super::dependencies::title_store_sources(&ctx, &root, &transcript_path, &[], &resolve);
+    assert!(sources.iter().any(|s| s.source_path == linked_db));
+    assert!(
+        sources.iter().any(|s| s.source_path == canonical_wal),
+        "sidecars must be watched beside the canonical SQLite target: {sources:?}"
+    );
+    assert!(
+        !sources.iter().any(|s| s.source_path == spelling_wal),
+        "the symlink spelling must not define SQLite's companion location"
+    );
+    assert!(
+        super::dependencies::title_store_sources(
+            &ctx,
+            &root,
+            &transcript_path,
+            &[canonical_wal],
+            &resolve,
+        )
+        .is_empty(),
+        "excluding a canonical companion must withdraw the symlinked store"
     );
 }
 

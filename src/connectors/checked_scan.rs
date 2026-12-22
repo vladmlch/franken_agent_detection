@@ -340,6 +340,18 @@ pub fn read_dir_optional_entries_or_record_failure(
     }
 }
 
+/// Whether a path exists at least as an lstat-visible object, or cannot even
+/// be inspected for a reason other than plain absence. Implicit default roots
+/// use this broader admission rule than `is_dir()`: dangling symlinks and
+/// permission/stat failures must reach checked traversal so they are recorded
+/// as retryable scan failures instead of being silently treated as unrelated.
+pub fn present_or_io_error(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Whether an unrecognized explicit root exhibits an I/O failure that a scan
 /// must surface. Root recognition normally inspects content shape, but an
 /// unreadable directory cannot prove that shape; admitting it lets the checked

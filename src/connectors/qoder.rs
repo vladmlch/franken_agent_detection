@@ -431,7 +431,8 @@ impl QoderConnector {
                         .with_fs_metadata(),
                     );
                 }
-                for dependency in dependencies::existing_sources(title_sources)
+                for dependency in title_sources
+                    .into_iter()
                     .chain(dependencies::existing_sources(subagent_sources))
                 {
                     if seen_dependency_files.insert(dedupe_path_key(&dependency.source_path)) {

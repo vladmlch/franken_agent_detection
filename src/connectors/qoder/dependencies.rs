@@ -3,6 +3,7 @@
 use crate::connectors::checked_scan::ScanFailures;
 use crate::connectors::file_modified_since;
 use crate::connectors::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
+use crate::connectors::sqlite_dependencies::{sqlite_sidecar_paths, sqlite_sidecars_excluded};
 use crate::connectors::utils::path_is_excluded;
 use std::path::{Path, PathBuf};
 
@@ -13,8 +14,6 @@ pub(super) fn title_store_sources(
     excluded_paths: &[PathBuf],
     resolve: &dyn Fn(&Path) -> Option<PathBuf>,
 ) -> Vec<DiscoveredSourceFile> {
-    const SIDECARS: [(&str, bool); 3] = [("-wal", true), ("-shm", false), ("-journal", true)];
-
     if !cfg!(any(
         feature = "cursor",
         feature = "opencode",
@@ -28,23 +27,25 @@ pub(super) fn title_store_sources(
     let Some(db) = resolve(transcript) else {
         return Vec::new();
     };
-    let mut candidates = Vec::with_capacity(1 + SIDECARS.len());
-    candidates.push((db.clone(), true, DiscoveredSourceRole::SqliteDatabase));
-    for (suffix, include_when_absent) in SIDECARS {
-        let mut path = db.as_os_str().to_os_string();
-        path.push(suffix);
-        candidates.push((
-            PathBuf::from(path),
-            include_when_absent,
-            DiscoveredSourceRole::MetadataSidecar,
-        ));
-    }
+    let mut candidates = vec![(db.clone(), true, DiscoveredSourceRole::SqliteDatabase)];
+    candidates.extend(
+        sqlite_sidecar_paths(&db)
+            .into_iter()
+            .map(|(path, include_when_absent)| {
+                (
+                    path,
+                    include_when_absent,
+                    DiscoveredSourceRole::MetadataSidecar,
+                )
+            }),
+    );
     // Excluding any SQLite companion withdraws the whole optional store:
     // the SQLite reader must never discover and read that companion itself.
-    if candidates
-        .iter()
-        .any(|(path, _, _)| path_is_excluded(path, excluded_paths))
-        || !std::fs::symlink_metadata(&db).is_ok_and(|metadata| metadata.is_file())
+    // Follow a symlinked database for the primary-file check, while the
+    // companion policy above watches paths beside SQLite's canonical target.
+    if path_is_excluded(&db, excluded_paths)
+        || sqlite_sidecars_excluded(&db, excluded_paths)
+        || !std::fs::metadata(&db).is_ok_and(|metadata| metadata.is_file())
     {
         return Vec::new();
     }

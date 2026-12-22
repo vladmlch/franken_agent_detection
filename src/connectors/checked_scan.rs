@@ -241,21 +241,11 @@ impl ScanFailures {
     }
 }
 
-/// Read one directory while retaining both open and per-entry iteration
-/// failures for the final scan result. Broken symlink entries are skipped
-/// after being recorded, matching [`checked_walk`].
-#[allow(dead_code)]
-pub fn read_dir_entries_or_record_failure(
+fn collect_read_dir_entries_or_record_failures(
     failures: &mut ScanFailures,
     path: &Path,
+    entries: std::fs::ReadDir,
 ) -> Vec<std::fs::DirEntry> {
-    let entries = match std::fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(error) => {
-            failures.record(path, error);
-            return Vec::new();
-        }
-    };
     let mut out = Vec::new();
     for item in entries {
         match item {
@@ -278,6 +268,40 @@ pub fn read_dir_entries_or_record_failure(
         }
     }
     out
+}
+
+/// Read one required directory while retaining both open and per-entry
+/// iteration failures for the final scan result. Broken symlink entries are
+/// skipped after being recorded, matching [`checked_walk`].
+pub fn read_dir_entries_or_record_failure(
+    failures: &mut ScanFailures,
+    path: &Path,
+) -> Vec<std::fs::DirEntry> {
+    match std::fs::read_dir(path) {
+        Ok(entries) => collect_read_dir_entries_or_record_failures(failures, path, entries),
+        Err(error) => {
+            failures.record(path, error);
+            Vec::new()
+        }
+    }
+}
+
+/// Read one optional directory without an `exists()`/`read_dir()` race.
+/// Plain absence is a healthy empty result; every other open failure is
+/// retained for the final scan result exactly as in
+/// [`read_dir_entries_or_record_failure`].
+pub fn read_dir_optional_entries_or_record_failure(
+    failures: &mut ScanFailures,
+    path: &Path,
+) -> Vec<std::fs::DirEntry> {
+    match std::fs::read_dir(path) {
+        Ok(entries) => collect_read_dir_entries_or_record_failures(failures, path, entries),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            failures.record(path, error);
+            Vec::new()
+        }
+    }
 }
 
 /// Walk admitted paths while retaining traversal failures for the final scan
@@ -457,6 +481,29 @@ mod core_tests {
         assert!(read_dir_entries_or_record_failure(&mut failures, dir.path()).is_empty());
         let rendered = format!("{:#}", failures.finish().unwrap_err());
         assert!(rendered.contains("dangling symlink"));
+    }
+
+    #[test]
+    fn optional_read_dir_not_found_is_empty_without_failure() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("missing");
+        let mut failures = ScanFailures::sources("ReadDirTest");
+        assert!(read_dir_optional_entries_or_record_failure(&mut failures, &missing).is_empty());
+        failures.finish().unwrap();
+    }
+
+    #[test]
+    fn optional_read_dir_not_a_directory_is_recorded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("regular-file");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let mut failures = ScanFailures::sources("ReadDirTest");
+        assert!(read_dir_optional_entries_or_record_failure(&mut failures, &file).is_empty());
+        let err = failures.finish().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::NotADirectory)
+        );
     }
 }
 

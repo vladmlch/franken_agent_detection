@@ -313,10 +313,7 @@ fn load_task_sidecars(
     failures: &mut crate::connectors::checked_scan::ScanFailures,
 ) -> TaskSidecarIndex {
     let mut index = TaskSidecarIndex::default();
-    if !subagents_dir.exists() {
-        return index;
-    }
-    let entries = crate::connectors::checked_scan::read_dir_entries_or_record_failure(
+    let entries = crate::connectors::checked_scan::read_dir_optional_entries_or_record_failure(
         failures,
         subagents_dir,
     );

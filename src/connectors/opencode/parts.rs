@@ -208,12 +208,8 @@ pub(super) fn session_has_updates(
     };
 
     let session_msg_dir = message_root.join(&session_id);
-    if !session_msg_dir.exists() {
-        return false;
-    }
-
     let mut message_ids = Vec::new();
-    for entry in crate::connectors::checked_scan::read_dir_entries_or_record_failure(
+    for entry in crate::connectors::checked_scan::read_dir_optional_entries_or_record_failure(
         failures,
         &session_msg_dir,
     ) {
@@ -227,17 +223,14 @@ pub(super) fn session_has_updates(
             }
             match ids::storage_id_from_file_stem(&path, "message") {
                 Ok(stem) => message_ids.push(stem),
-                Err(reason) => failures.record(&path, anyhow::anyhow!(reason)),
+                Err(_) => return true,
             }
         }
     }
 
     for message_id in message_ids {
         let part_dir = part_root.join(&message_id);
-        if !part_dir.exists() {
-            continue;
-        }
-        for entry in crate::connectors::checked_scan::read_dir_entries_or_record_failure(
+        for entry in crate::connectors::checked_scan::read_dir_optional_entries_or_record_failure(
             failures,
             &part_dir,
         ) {
@@ -288,23 +281,25 @@ pub(super) fn load_messages_with_exclusions(
 ) -> Result<Vec<NormalizedMessage>> {
     let mut pending: Vec<(Option<i64>, String, NormalizedMessage)> = Vec::new();
 
-    // Find all message files for this session
-    let msg_files: Vec<PathBuf> = crate::connectors::checked_scan::checked_walk(
-        session_msg_dir,
-        1,
-        |path| path_is_excluded(path, excluded_paths),
-        failures,
-    )
-    .filter(|e| e.file_type().is_file())
-    .filter(|e| !path_is_excluded(e.path(), excluded_paths))
-    .filter(|e| {
-        e.path()
-            .extension()
-            .map(|ext| ext == "json")
-            .unwrap_or(false)
-    })
-    .map(|e| e.path().to_path_buf())
-    .collect();
+    // Find all message files for this session. The direct read is the
+    // atomic optional-directory probe: disappearance is an empty inventory,
+    // while ENOTDIR/permission failures remain scan failures.
+    let msg_files: Vec<PathBuf> =
+        crate::connectors::checked_scan::read_dir_optional_entries_or_record_failure(
+            failures,
+            session_msg_dir,
+        )
+        .into_iter()
+        .filter(|e| e.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter(|e| !path_is_excluded(&e.path(), excluded_paths))
+        .filter(|e| {
+            e.path()
+                .extension()
+                .map(|ext| ext == "json")
+                .unwrap_or(false)
+        })
+        .map(|e| e.path())
+        .collect();
 
     for msg_file in msg_files {
         let filename_message_id = match ids::storage_id_from_file_stem(&msg_file, "message") {
@@ -343,36 +338,35 @@ pub(super) fn load_messages_with_exclusions(
         let mut parts: Vec<LoadedPart> = Vec::new();
         let msg_part_dir = part_dir.join(&msg_info.id);
 
-        if msg_part_dir.exists() && !path_is_excluded(&msg_part_dir, excluded_paths) {
-            let part_entries: Vec<_> = crate::connectors::checked_scan::checked_walk(
-                &msg_part_dir,
-                1,
-                |path| path_is_excluded(path, excluded_paths),
-                failures,
-            )
-            .collect();
+        if !path_is_excluded(&msg_part_dir, excluded_paths) {
+            let part_entries =
+                crate::connectors::checked_scan::read_dir_optional_entries_or_record_failure(
+                    failures,
+                    &msg_part_dir,
+                );
             for entry in part_entries {
-                if !entry.file_type().is_file() || path_is_excluded(entry.path(), excluded_paths) {
+                let path = entry.path();
+                if !entry.file_type().is_ok_and(|kind| kind.is_file())
+                    || path_is_excluded(&path, excluded_paths)
+                {
                     continue;
                 }
-                let path = entry.path();
                 if !path.extension().map(|e| e == "json").unwrap_or(false) {
                     continue;
                 }
-                if let Err(reason) = ids::storage_id_from_file_stem(path, "part") {
-                    failures.record(path, anyhow::anyhow!(reason));
+                if let Err(reason) = ids::storage_id_from_file_stem(&path, "part") {
+                    failures.record(&path, anyhow::anyhow!(reason));
                     continue;
                 }
-                if path.extension().map(|e| e == "json").unwrap_or(false)
-                    && let Some(content) = read_capped(path)
-                        .ok()
-                        .flatten()
-                        .map(|c| c.trim_start_matches('\u{feff}').to_string())
+                if let Some(content) = read_capped(&path)
+                    .ok()
+                    .flatten()
+                    .map(|c| c.trim_start_matches('\u{feff}').to_string())
                     && let Ok(raw) = serde_json::from_str::<serde_json::Value>(&content)
                     && let Ok(info) = serde_json::from_value::<PartInfo>(raw.clone())
                 {
                     let validation = info.id.as_deref().map_or(Ok(()), |id| {
-                        ids::validate_json_id_against_file(id, path, "part")
+                        ids::validate_json_id_against_file(id, &path, "part")
                     });
                     let validation = validation.and_then(|()| {
                         info.message_id.as_deref().map_or(Ok(()), |id| {
@@ -388,7 +382,7 @@ pub(super) fn load_messages_with_exclusions(
                         })
                     });
                     if let Err(reason) = validation {
-                        failures.record(path, anyhow::anyhow!(reason));
+                        failures.record(&path, anyhow::anyhow!(reason));
                         continue;
                     }
                     parts.push(LoadedPart { info, raw });

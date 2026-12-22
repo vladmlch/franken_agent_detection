@@ -13,6 +13,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::OpenCodeConnector;
+use super::parts::{load_messages_with_exclusions, session_has_updates};
 use super::tests_support::{create_opencode_storage, remote_scan_context};
 use crate::connectors::Connector;
 
@@ -257,4 +258,50 @@ fn discovery_rejects_a_windows_separator_filename_identity() {
     let error = connector.discover_source_files(&ctx).unwrap_err();
     let error = format!("{error:#}");
     assert!(error.contains("unsafe OpenCode session id"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_message_stem_is_recorded_once_across_freshness_and_load() {
+    let dir = TempDir::new().unwrap();
+    let storage = create_opencode_storage(&dir);
+    write_valid_session(&storage);
+    let session_file = storage.join("session/proj/sess-safe.json");
+    let message_dir = storage.join("message/sess-safe");
+    fs::create_dir_all(&message_dir).unwrap();
+    fs::write(
+        message_dir.join("..\\evil.json"),
+        json!({
+            "id": "..\\evil",
+            "role": "user",
+            "sessionID": "sess-safe",
+            "time": {"created": 1733000000}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut failures =
+        crate::connectors::checked_scan::ScanFailures::sources("OpenCode test");
+    assert!(session_has_updates(
+        &session_file,
+        &storage.join("message"),
+        &storage.join("part"),
+        Some(i64::MAX),
+        &mut failures
+    ));
+    let messages = load_messages_with_exclusions(
+        &message_dir,
+        &storage.join("part"),
+        &[],
+        &mut failures,
+    )
+    .unwrap();
+    assert!(messages.is_empty());
+
+    let rendered = format!("{:#}", failures.finish().unwrap_err());
+    assert!(
+        rendered.contains("scan incomplete: 1 source(s) failed"),
+        "invalid stem must be recorded exactly once: {rendered}"
+    );
 }

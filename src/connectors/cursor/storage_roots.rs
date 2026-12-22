@@ -17,14 +17,12 @@ pub(super) fn workspace_db_files_checked(
     if direct.is_file() {
         files.push(direct);
     }
-    if base.exists() {
-        for entry in crate::connectors::checked_scan::read_dir_entries_or_record_failure(
-            failures, base,
-        ) {
-            let file = entry.path().join("state.vscdb");
-            if file.is_file() {
-                files.push(file);
-            }
+    for entry in crate::connectors::checked_scan::read_dir_optional_entries_or_record_failure(
+        failures, base,
+    ) {
+        let file = entry.path().join("state.vscdb");
+        if file.is_file() {
+            files.push(file);
         }
     }
     files.sort();

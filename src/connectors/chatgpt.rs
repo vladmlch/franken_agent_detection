@@ -260,10 +260,6 @@ impl ChatGptConnector {
     ) -> Vec<(PathBuf, bool)> {
         let mut dirs = Vec::new();
 
-        if !base.exists() {
-            return dirs;
-        }
-
         // 1. Check if base itself is a conversation dir
         if base.is_dir()
             && let Some(name) = base.file_name().and_then(|n| n.to_str())
@@ -275,7 +271,9 @@ impl ChatGptConnector {
         }
 
         // 2. Check children (standard behavior)
-        for entry in super::checked_scan::read_dir_entries_or_record_failure(failures, base) {
+        for entry in
+            super::checked_scan::read_dir_optional_entries_or_record_failure(failures, base)
+        {
             let path = entry.path();
             if !path.is_dir() {
                 continue;

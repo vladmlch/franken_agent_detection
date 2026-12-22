@@ -7,18 +7,24 @@ fn invalid(kind: &str, id: &str, reason: &str) -> String {
 }
 
 fn is_windows_device_name(id: &str) -> bool {
-    let base = id.split('.').next().unwrap_or(id);
+    let base = id
+        .split('.')
+        .next()
+        .unwrap_or(id)
+        .trim_end_matches([' ', '.']);
     if matches!(
         base.to_ascii_uppercase().as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
     ) {
         return true;
     }
-    let bytes = base.as_bytes();
-    bytes.len() == 4
-        && (bytes[..3].eq_ignore_ascii_case(b"COM")
-            || bytes[..3].eq_ignore_ascii_case(b"LPT"))
-        && bytes[3].is_ascii_digit()
+    let chars: Vec<char> = base.chars().collect();
+    if chars.len() != 4 {
+        return false;
+    }
+    let prefix: String = chars[..3].iter().collect();
+    (prefix.eq_ignore_ascii_case("com") || prefix.eq_ignore_ascii_case("lpt"))
+        && (chars[3].is_ascii_digit() || matches!(chars[3], '¹' | '²' | '³'))
 }
 
 pub(super) fn validate_storage_id_component(id: &str, kind: &str) -> Result<(), String> {
@@ -118,6 +124,13 @@ mod tests {
             "nul.txt",
             "COM1",
             "lpt9",
+            "CON .x",
+            "NUL .x",
+            "COM1 .x",
+            "CONIN$",
+            "CONOUT$",
+            "COM¹",
+            "LPT²",
         ] {
             assert!(
                 validate_storage_id_component(id, "session").is_err(),

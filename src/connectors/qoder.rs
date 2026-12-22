@@ -181,13 +181,11 @@ impl QoderConnector {
             return Vec::new();
         }
 
-        if !scan_target.exists() {
-            return Vec::new();
-        }
-        let top_entries = crate::connectors::checked_scan::read_dir_entries_or_record_failure(
-            failures,
-            scan_target,
-        );
+        let top_entries =
+            crate::connectors::checked_scan::read_dir_optional_entries_or_record_failure(
+                failures,
+                scan_target,
+            );
 
         let mut files = Vec::new();
         for entry in top_entries {
@@ -199,7 +197,9 @@ impl QoderConnector {
                 continue;
             }
             let project_entries =
-                crate::connectors::checked_scan::read_dir_entries_or_record_failure(failures, &path);
+                crate::connectors::checked_scan::read_dir_optional_entries_or_record_failure(
+                    failures, &path,
+                );
             for proj_entry in project_entries {
                 let child = proj_entry.path();
                 if !child.is_dir() && Self::is_main_session_file_name(&child) {
@@ -231,13 +231,11 @@ impl QoderConnector {
             return Vec::new();
         }
 
-        if !scan_target.exists() {
-            return Vec::new();
-        }
-        let top_entries = crate::connectors::checked_scan::read_dir_entries_or_record_failure(
-            failures,
-            scan_target,
-        );
+        let top_entries =
+            crate::connectors::checked_scan::read_dir_optional_entries_or_record_failure(
+                failures,
+                scan_target,
+            );
 
         let mut files = Vec::new();
         for entry in top_entries {
@@ -246,7 +244,7 @@ impl QoderConnector {
                 continue;
             }
             let project_entries =
-                crate::connectors::checked_scan::read_dir_entries_or_record_failure(
+                crate::connectors::checked_scan::read_dir_optional_entries_or_record_failure(
                     failures,
                     &project_dir,
                 );
@@ -262,11 +260,8 @@ impl QoderConnector {
                     continue;
                 }
                 let subagents_dir = session_dir.join("subagents");
-                if !subagents_dir.exists() {
-                    continue;
-                }
                 let subagent_entries =
-                    crate::connectors::checked_scan::read_dir_entries_or_record_failure(
+                    crate::connectors::checked_scan::read_dir_optional_entries_or_record_failure(
                         failures,
                         &subagents_dir,
                     );

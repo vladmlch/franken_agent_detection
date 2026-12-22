@@ -1008,7 +1008,9 @@ fn token_count_preserves_reasoning_service_tier_and_uncached_fields() {
     assert_eq!(usage["service_tier"], json!("flex"));
 
     let extracted = extract_codex_tokens(&convs[0].messages[0].extra);
-    assert_eq!(extracted.input_tokens, Some(100));
+    // D4 v2 keeps the explicit uncached input canonical while preserving
+    // OpenAI's already reasoning-inclusive output.
+    assert_eq!(extracted.input_tokens, Some(70));
     assert_eq!(extracted.output_tokens, Some(20));
     assert_eq!(extracted.cache_read_tokens, Some(30));
     assert_eq!(extracted.thinking_tokens, Some(7));

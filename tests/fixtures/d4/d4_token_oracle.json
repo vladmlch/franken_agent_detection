@@ -1,0 +1,155 @@
+{
+  "schema": "d4_token_semantics_v2_oracle",
+  "fixture_db_path": "/Volumes/SSD_1TB_M2/cass_compilations/runs/wavee_runs_20261222/d4_fixtures/opencode_d4_anonymized.db",
+  "fixture_db_sha256": "34a3fd998506e704e3d747865d81917424c7357018c95b767654abf976c348ad",
+  "observed_real_opencode_sample_keys": [
+    "agent",
+    "content",
+    "cost",
+    "finish",
+    "model",
+    "rawFinish",
+    "snapshot",
+    "time",
+    "tokens"
+  ],
+  "empirical_proofs_from_live_opencode_db": [
+    "Real OpenCode session_message rows have cache.read (8832) > input (2984), proving OpenCode tokens.input is UNCACHED (exclusive of cache.read).",
+    "Real OpenCode session_message rows have reasoning (170) > output (27), and session_v2 rollups satisfy tokens_output == SUM(msg.tokens.output) and tokens_reasoning == SUM(msg.tokens.reasoning), proving OpenCode tokens.output is EXCLUSIVE of tokens.reasoning.",
+    "By contrast, Codex (OpenAI Responses API) reports input_tokens INCLUSIVE of cached_input_tokens and output_tokens INCLUSIVE of reasoning_output_tokens."
+  ],
+  "d4_canonical_v2_contract": {
+    "token_semantics_version": 2,
+    "input_tokens": "uncached (non-cached) input tokens only",
+    "cache_read_tokens": "cache read tokens",
+    "cache_creation_tokens": "cache creation / write tokens",
+    "output_tokens": "total output tokens INCLUSIVE of thinking/reasoning tokens",
+    "thinking_tokens": "reasoning / thinking tokens (subset of output_tokens)",
+    "total_tokens": "input_tokens + cache_read_tokens + cache_creation_tokens + output_tokens (thinking_tokens NOT added again)",
+    "cass_compute_cost": "input_tokens * input_rate + cache_read_tokens * cache_read_rate + cache_creation_tokens * cache_write_rate + output_tokens * output_rate (NO subtraction of cache from input_tokens under v2!)"
+  },
+  "opencode_sessions": [
+    {
+      "session_id": "ses_d4_opencode_v2_a",
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-5",
+      "messages": [
+        {
+          "message_id": "ses_d4_opencode_v2_a_msg_asst_2",
+          "raw_opencode_tokens": {
+            "input": 2984,
+            "output": 97,
+            "reasoning": 111,
+            "cache": {
+              "read": 8832,
+              "write": 0
+            }
+          },
+          "expected_d4_canonical": {
+            "input_tokens_uncached": 2984,
+            "cache_read_tokens": 8832,
+            "cache_creation_tokens": 0,
+            "output_tokens_inclusive": 208,
+            "thinking_tokens": 111,
+            "total_tokens": 12024
+          }
+        }
+      ]
+    },
+    {
+      "session_id": "ses_d4_opencode_v2_b",
+      "provider": "openai",
+      "model": "gpt-5",
+      "messages": [
+        {
+          "message_id": "ses_d4_opencode_v2_b_msg_asst_2",
+          "raw_opencode_tokens": {
+            "input": 8618,
+            "output": 45,
+            "reasoning": 0,
+            "cache": {
+              "read": 1536,
+              "write": 0
+            }
+          },
+          "expected_d4_canonical": {
+            "input_tokens_uncached": 8618,
+            "cache_read_tokens": 1536,
+            "cache_creation_tokens": 0,
+            "output_tokens_inclusive": 45,
+            "thinking_tokens": 0,
+            "total_tokens": 10199
+          }
+        }
+      ]
+    },
+    {
+      "session_id": "ses_d4_opencode_v2_c",
+      "provider": "anthropic",
+      "model": "claude-opus-4-5",
+      "messages": [
+        {
+          "message_id": "ses_d4_opencode_v2_c_msg_asst_2",
+          "raw_opencode_tokens": {
+            "input": 9857,
+            "output": 27,
+            "reasoning": 170,
+            "cache": {
+              "read": 128,
+              "write": 0
+            }
+          },
+          "expected_d4_canonical": {
+            "input_tokens_uncached": 9857,
+            "cache_read_tokens": 128,
+            "cache_creation_tokens": 0,
+            "output_tokens_inclusive": 197,
+            "thinking_tokens": 170,
+            "total_tokens": 10182
+          }
+        },
+        {
+          "message_id": "ses_d4_opencode_v2_c_msg_asst_3",
+          "raw_opencode_tokens": {
+            "input": 193307,
+            "output": 29696,
+            "reasoning": 7641,
+            "cache": {
+              "read": 1536,
+              "write": 182797
+            }
+          },
+          "expected_d4_canonical": {
+            "input_tokens_uncached": 193307,
+            "cache_read_tokens": 1536,
+            "cache_creation_tokens": 182797,
+            "output_tokens_inclusive": 37337,
+            "thinking_tokens": 7641,
+            "total_tokens": 414977
+          }
+        }
+      ]
+    }
+  ],
+  "codex_contrast_cases": [
+    {
+      "case_id": "codex_inclusive_cache_and_reasoning",
+      "raw_codex_last_token_usage": {
+        "input_tokens": 11816,
+        "cached_input_tokens": 8832,
+        "output_tokens": 208,
+        "reasoning_output_tokens": 111,
+        "total_tokens": 12024
+      },
+      "expected_d4_canonical": {
+        "input_tokens_uncached": 2984,
+        "cache_read_tokens": 8832,
+        "cache_creation_tokens": 0,
+        "output_tokens_inclusive": 208,
+        "thinking_tokens": 111,
+        "total_tokens": 12024
+      },
+      "note": "Same underlying usage as OpenCode Case A (2984 uncached + 8832 cached = 11816 total input; 97 visible + 111 reasoning = 208 total output), proving OpenCode vs Codex converge to the EXACT same D4 canonical representation and cost!"
+    }
+  ]
+}

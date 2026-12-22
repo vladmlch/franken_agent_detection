@@ -83,8 +83,9 @@ impl CodexConnector {
         }
         // Codex reports prompt-cache hits as `cached_input_tokens`, a
         // SUBSET of input_tokens — NOT additive like Anthropic's
-        // cache_read/cache_creation split. The verbatim key is preserved so
-        // downstream inclusive-input arithmetic remains unchanged (D4).
+        // cache_read/cache_creation split. The verbatim wire keys are
+        // preserved here; D4 v2 uncached-input normalization happens in the
+        // shared token extractor.
         // Service tier is not always nested inside the usage object in
         // historical rollouts; keep the nearest explicit payload copy.
         if let Some(service_tier) = usage_block

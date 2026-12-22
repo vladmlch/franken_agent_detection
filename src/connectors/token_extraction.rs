@@ -44,7 +44,10 @@ pub struct ExtractedTokenUsage {
 }
 
 impl ExtractedTokenUsage {
-    /// Compute total tokens from all components.
+    /// Compute total canonical tokens. Under D4 v2 input is uncached and
+    /// output already includes thinking, so the four additive components are
+    /// input, output, cache reads, and cache writes; thinking is never added
+    /// a second time.
     #[must_use]
     pub fn total_tokens(&self) -> Option<i64> {
         let mut total: i64 = 0;
@@ -71,6 +74,7 @@ impl ExtractedTokenUsage {
             || self.output_tokens.is_some()
             || self.cache_read_tokens.is_some()
             || self.cache_creation_tokens.is_some()
+            || self.thinking_tokens.is_some()
     }
 }
 
@@ -216,24 +220,18 @@ pub fn extract_claude_code_tokens(extra: &Value) -> ExtractedTokenUsage {
 
     let compact_usage = extra.pointer("/cass/token_usage");
     let usage_block = compact_usage.or_else(|| extra.pointer("/message/usage"));
-    let input_tokens = usage_block
-        .and_then(|u| u.get("input_tokens"))
-        .and_then(Value::as_i64);
-    let output_tokens = usage_block
-        .and_then(|u| u.get("output_tokens"))
-        .and_then(Value::as_i64);
+    let input_tokens = usage_block.and_then(|u| read_nonneg_i64(u, &["input_tokens"]));
+    let thinking_tokens =
+        usage_block.and_then(|u| read_nonneg_i64(u, &["thinking_tokens", "reasoning_tokens"]));
+    let output_tokens = inclusive_output_tokens(
+        usage_block.and_then(|u| read_nonneg_i64(u, &["output_tokens"])),
+        thinking_tokens,
+    );
     let cache_read_tokens = usage_block
-        .and_then(|u| {
-            u.get("cache_read_tokens")
-                .or_else(|| u.get("cache_read_input_tokens"))
-        })
-        .and_then(Value::as_i64);
-    let cache_creation_tokens = usage_block
-        .and_then(|u| {
-            u.get("cache_creation_tokens")
-                .or_else(|| u.get("cache_creation_input_tokens"))
-        })
-        .and_then(Value::as_i64);
+        .and_then(|u| read_nonneg_i64(u, &["cache_read_tokens", "cache_read_input_tokens"]));
+    let cache_creation_tokens = usage_block.and_then(|u| {
+        read_nonneg_i64(u, &["cache_creation_tokens", "cache_creation_input_tokens"])
+    });
     let service_tier = usage_block
         .and_then(|u| u.get("service_tier"))
         .and_then(|v| v.as_str())
@@ -243,10 +241,7 @@ pub fn extract_claude_code_tokens(extra: &Value) -> ExtractedTokenUsage {
         || output_tokens.is_some()
         || cache_read_tokens.is_some()
         || cache_creation_tokens.is_some()
-        || compact_usage
-            .and_then(|usage| usage.get("data_source"))
-            .and_then(|value| value.as_str())
-            == Some("api");
+        || thinking_tokens.is_some();
 
     let compact_tool_call_count = extra
         .pointer("/cass/tool_call_count")
@@ -278,7 +273,7 @@ pub fn extract_claude_code_tokens(extra: &Value) -> ExtractedTokenUsage {
         output_tokens,
         cache_read_tokens,
         cache_creation_tokens,
-        thinking_tokens: None,
+        thinking_tokens,
         service_tier,
         has_tool_calls,
         tool_call_count,
@@ -317,6 +312,18 @@ fn read_nonneg_i64(obj: &Value, keys: &[&str]) -> Option<i64> {
         .find_map(|key| obj.get(*key))
         .and_then(Value::as_i64)
         .filter(|count| *count >= 0)
+}
+
+/// Canonical D4 output is inclusive of thinking/reasoning. Providers that
+/// already include reasoning keep their larger recorded output; a malformed
+/// smaller output is clamped to the known reasoning subset rather than
+/// becoming internally inconsistent.
+fn inclusive_output_tokens(output: Option<i64>, thinking: Option<i64>) -> Option<i64> {
+    match (output, thinking) {
+        (Some(output), Some(thinking)) => Some(output.max(thinking)),
+        (None, Some(thinking)) => Some(thinking),
+        (output, None) => output,
+    }
 }
 
 fn read_nonempty_str(v: Option<&Value>) -> Option<String> {
@@ -401,15 +408,13 @@ fn codex_tool_call_count(extra: &Value) -> u32 {
 
 /// Extract token usage from a Codex message's raw data.
 ///
-/// **CRITICAL INVARIANT**: `input_tokens` MUST remain *inclusive* of
-/// `cache_read_tokens` and `cache_creation_tokens`. `cass`'s `compute_cost`
-/// subtracts `cache_read_tokens + cache_creation_tokens` from `input_tokens`
-/// to derive uncached input cost. Codex's native `input_tokens` already
-/// includes cached tokens, so we preserve it verbatim when present; when
-/// `uncached_input_tokens` is provided separately (or raw `input_tokens` is
-/// smaller than `cache_read + cache_creation`), we reconstruct
-/// `input_tokens = uncached + cache_read + cache_creation` so
-/// `input_tokens >= cache_read + cache_creation` holds.
+/// D4 canonical v2: `input_tokens` is UNCACHED input only, while
+/// `output_tokens` is INCLUSIVE of reasoning. Codex/OpenAI report the inverse
+/// raw shape: native `input_tokens` includes `cached_input_tokens` and cache
+/// writes, while native `output_tokens` already includes reasoning output.
+/// Normalize input by subtracting the cache components (or trusting an
+/// explicit `uncached_input_tokens`) and preserve output without adding
+/// reasoning a second time.
 #[must_use]
 pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
     let mut fields = CodexUsageFields::default();
@@ -417,9 +422,7 @@ pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
 
     if let Some(attached) = extra.pointer("/cass/token_usage") {
         fields = read_codex_usage_block(attached);
-        if attached.get("data_source").and_then(Value::as_str) == Some("api")
-            || fields.has_any_counts()
-        {
+        if fields.has_any_counts() {
             data_source = TokenDataSource::Api;
         }
     }
@@ -447,18 +450,26 @@ pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
         }
     }
 
-    let cache_sum = fields
-        .cache_read_tokens
+    // OpenAI usage details form one complete cache split: when either cache
+    // counter is present, an omitted counterpart means zero rather than
+    // unknown. This lets a native Codex row canonicalize exactly onto the
+    // provider-independent D4 representation instead of oscillating between
+    // `None` and explicit zeroes.
+    let (cache_read_tokens, cache_creation_tokens) =
+        match (fields.cache_read_tokens, fields.cache_creation_tokens) {
+            (Some(read), None) => (Some(read), Some(0)),
+            (None, Some(write)) => (Some(0), Some(write)),
+            split => split,
+        };
+    let cache_sum = cache_read_tokens
         .unwrap_or(0)
-        .saturating_add(fields.cache_creation_tokens.unwrap_or(0));
-    let mut input_tokens = fields.input_tokens;
-    if let Some(uncached) = fields.uncached_input_tokens {
-        let inclusive = uncached.saturating_add(cache_sum);
-        input_tokens = Some(match input_tokens {
-            Some(raw) if raw >= cache_sum => raw,
-            _ => inclusive,
-        });
-    }
+        .saturating_add(cache_creation_tokens.unwrap_or(0));
+    let input_tokens = fields.uncached_input_tokens.or_else(|| {
+        fields
+            .input_tokens
+            .map(|raw| raw.saturating_sub(cache_sum).max(0))
+    });
+    let output_tokens = inclusive_output_tokens(fields.output_tokens, fields.thinking_tokens);
 
     let service_tier = fields
         .service_tier
@@ -483,9 +494,9 @@ pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
         model_name,
         provider,
         input_tokens,
-        output_tokens: fields.output_tokens,
-        cache_read_tokens: fields.cache_read_tokens,
-        cache_creation_tokens: fields.cache_creation_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
         thinking_tokens: fields.thinking_tokens,
         service_tier,
         has_tool_calls: tool_call_count > 0,
@@ -793,7 +804,11 @@ fn extract_opencode_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
             .any(|v| v > 0);
         if has_positive_api_count {
             extracted.input_tokens = input;
-            extracted.output_tokens = output;
+            extracted.output_tokens = match (output, reasoning) {
+                (Some(output), Some(reasoning)) => output.checked_add(reasoning),
+                (None, Some(reasoning)) => Some(reasoning),
+                (output, None) => output,
+            };
             extracted.thinking_tokens = reasoning;
             extracted.cache_read_tokens = cache_read;
             extracted.cache_creation_tokens = cache_write;
@@ -1078,6 +1093,38 @@ mod tests {
     }
 
     #[test]
+    fn extract_claude_code_tokens_rejects_negative_counts_and_empty_api_markers() {
+        let negative = serde_json::json!({
+            "cass": {
+                "token_usage": {
+                    "input_tokens": -100,
+                    "output_tokens": -20,
+                    "cache_read_tokens": -1,
+                    "cache_creation_tokens": -2,
+                    "data_source": "api"
+                }
+            }
+        });
+        let usage = extract_claude_code_tokens(&negative);
+        assert!(!usage.has_token_data());
+        assert_eq!(usage.data_source, TokenDataSource::Estimated);
+
+        let reasoning_only = serde_json::json!({
+            "cass": {
+                "token_usage": {
+                    "thinking_tokens": 17,
+                    "data_source": "api"
+                }
+            }
+        });
+        let usage = extract_claude_code_tokens(&reasoning_only);
+        assert_eq!(usage.thinking_tokens, Some(17));
+        assert_eq!(usage.output_tokens, Some(17));
+        assert!(usage.has_token_data());
+        assert_eq!(usage.data_source, TokenDataSource::Api);
+    }
+
+    #[test]
     fn extract_claude_code_tokens_no_usage() {
         let raw: Value = serde_json::json!({
             "type": "user",
@@ -1264,8 +1311,9 @@ mod tests {
         assert_eq!(usage.model_name.as_deref(), Some("claude-sonnet-4-5"));
         assert_eq!(usage.provider.as_deref(), Some("anthropic"));
         assert_eq!(usage.input_tokens, Some(420));
-        assert_eq!(usage.output_tokens, Some(135));
+        assert_eq!(usage.output_tokens, Some(160));
         assert_eq!(usage.thinking_tokens, Some(25));
+        assert_eq!(usage.total_tokens(), Some(685));
         assert_eq!(usage.cache_read_tokens, Some(90));
         assert_eq!(usage.cache_creation_tokens, Some(15));
         assert!(usage.has_tool_calls);
@@ -1470,7 +1518,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_codex_tokens_populates_cache_reasoning_tier_and_keeps_input_inclusive() {
+    fn extract_codex_tokens_normalizes_uncached_input_and_inclusive_output() {
         // Native Codex `last_token_usage` where `input_tokens` already includes cached tokens.
         let native_event = serde_json::json!({
             "type": "event_msg",
@@ -1491,16 +1539,13 @@ mod tests {
         });
         let usage = extract_codex_tokens(&native_event);
         assert_eq!(usage.data_source, TokenDataSource::Api);
-        assert_eq!(usage.input_tokens, Some(1000));
+        assert_eq!(usage.input_tokens, Some(250));
         assert_eq!(usage.output_tokens, Some(300));
         assert_eq!(usage.cache_read_tokens, Some(600));
         assert_eq!(usage.cache_creation_tokens, Some(150));
         assert_eq!(usage.thinking_tokens, Some(120));
+        assert_eq!(usage.total_tokens(), Some(1300));
         assert_eq!(usage.service_tier.as_deref(), Some("priority"));
-        assert!(
-            usage.input_tokens.unwrap()
-                >= usage.cache_read_tokens.unwrap() + usage.cache_creation_tokens.unwrap()
-        );
 
         // Attached `/cass/token_usage` with Anthropic-style cache keys and tier override.
         let attached_usage = serde_json::json!({
@@ -1519,13 +1564,14 @@ mod tests {
             }
         });
         let attached = extract_codex_tokens(&attached_usage);
-        assert_eq!(attached.input_tokens, Some(2000));
+        assert_eq!(attached.input_tokens, Some(500));
         assert_eq!(attached.cache_read_tokens, Some(1200));
         assert_eq!(attached.cache_creation_tokens, Some(300));
         assert_eq!(attached.thinking_tokens, Some(80));
         assert_eq!(attached.service_tier.as_deref(), Some("scale"));
 
-        // Separate `uncached_input_tokens` reconstructs inclusive `input_tokens >= cache_read + cache_creation`.
+        // An explicit uncached input count is already canonical and is never
+        // inflated back to Codex's inclusive wire shape.
         let uncached_only = serde_json::json!({
             "cass": {
                 "service_tier": "standard",
@@ -1538,19 +1584,17 @@ mod tests {
                 }
             }
         });
-        let reconstructed = extract_codex_tokens(&uncached_only);
-        assert_eq!(reconstructed.input_tokens, Some(1000));
-        assert_eq!(reconstructed.cache_read_tokens, Some(600));
-        assert_eq!(reconstructed.cache_creation_tokens, Some(150));
-        assert_eq!(reconstructed.thinking_tokens, Some(40));
-        assert_eq!(reconstructed.service_tier.as_deref(), Some("standard"));
-        assert!(
-            reconstructed.input_tokens.unwrap()
-                >= reconstructed.cache_read_tokens.unwrap()
-                    + reconstructed.cache_creation_tokens.unwrap()
-        );
+        let canonical = extract_codex_tokens(&uncached_only);
+        assert_eq!(canonical.input_tokens, Some(250));
+        assert_eq!(canonical.output_tokens, Some(100));
+        assert_eq!(canonical.cache_read_tokens, Some(600));
+        assert_eq!(canonical.cache_creation_tokens, Some(150));
+        assert_eq!(canonical.thinking_tokens, Some(40));
+        assert_eq!(canonical.total_tokens(), Some(1100));
+        assert_eq!(canonical.service_tier.as_deref(), Some("standard"));
 
-        // Pre-stripped `input_tokens` paired with `uncached_input_tokens` also enforces inclusive invariant.
+        // Explicit `uncached_input_tokens` wins even when the neighboring
+        // legacy `input_tokens` field uses the same pre-normalized number.
         let pre_stripped = serde_json::json!({
             "cass": {
                 "token_usage": {
@@ -1561,8 +1605,36 @@ mod tests {
                 }
             }
         });
-        let repaired = extract_codex_tokens(&pre_stripped);
-        assert_eq!(repaired.input_tokens, Some(1000));
+        let explicit = extract_codex_tokens(&pre_stripped);
+        assert_eq!(explicit.input_tokens, Some(250));
+    }
+
+    #[test]
+    fn extract_codex_tokens_clamps_malformed_cache_and_rejects_empty_api_markers() {
+        let malformed = serde_json::json!({
+            "cass": {
+                "token_usage": {
+                    "input_tokens": 100,
+                    "cached_input_tokens": 600,
+                    "cache_write_input_tokens": 150,
+                    "output_tokens": 20,
+                    "reasoning_output_tokens": 30,
+                    "data_source": "api"
+                }
+            }
+        });
+        let clamped = extract_codex_tokens(&malformed);
+        assert_eq!(clamped.input_tokens, Some(0));
+        assert_eq!(clamped.output_tokens, Some(30));
+        assert_eq!(clamped.thinking_tokens, Some(30));
+        assert_eq!(clamped.data_source, TokenDataSource::Api);
+
+        let marker_without_counts = serde_json::json!({
+            "cass": {"token_usage": {"data_source": "api", "input_tokens": -1}}
+        });
+        let invalid = extract_codex_tokens(&marker_without_counts);
+        assert!(!invalid.has_token_data());
+        assert_eq!(invalid.data_source, TokenDataSource::Estimated);
     }
 
     #[test]

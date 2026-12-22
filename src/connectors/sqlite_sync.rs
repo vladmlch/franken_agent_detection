@@ -1152,7 +1152,12 @@ pub fn store_is_provably_empty(db_path: &Path) -> bool {
                 Ok(meta) => !meta.is_file() || meta.len() > 0,
                 Err(error) => error.kind() != std::io::ErrorKind::NotFound,
             };
-        return !wal_has_content && !journal_sidecar_is_active(db_path);
+        let shm_is_uncertain =
+            match std::fs::symlink_metadata(container_sidecar_path(db_path, "-shm")) {
+                Ok(meta) => !meta.is_file(),
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            };
+        return !wal_has_content && !shm_is_uncertain && !journal_sidecar_is_active(db_path);
     }
 
     // Case 2: a real database file whose schema holds no tables at all.

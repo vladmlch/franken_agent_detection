@@ -1687,11 +1687,11 @@ fn same_process_live_wal_writer_falls_back_without_mutating_shm_read_marks() {
 
 #[cfg(unix)]
 #[test]
-fn dangling_wal_or_journal_symlink_defeats_empty_store_proof() {
+fn dangling_sidecar_symlink_defeats_empty_store_proof() {
     use std::os::unix::fs::symlink;
 
-    // Case 1: 0-byte store with dangling -wal or -journal symlink.
-    for suffix in ["-wal", "-journal"] {
+    // Case 1: 0-byte store with a dangling WAL/journal/shared-memory symlink.
+    for suffix in ["-wal", "-journal", "-shm"] {
         let dir = tempfile::TempDir::new().unwrap();
         let db = dir.path().join("store.db");
         std::fs::write(&db, []).unwrap();

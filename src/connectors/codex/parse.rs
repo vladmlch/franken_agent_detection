@@ -19,12 +19,13 @@ use crate::types::{NormalizedInvocation, NormalizedMessage};
 
 impl CodexConnector {
     pub(super) fn is_token_usage_target_message(message: &NormalizedMessage) -> bool {
-        // Attribute token_count usage to concrete assistant turns only.
-        // This avoids attaching usage to synthetic reasoning helper
-        // messages AND to the synthetic "[Tool: name]" placeholders pushed
-        // for function_call items — a token_count following a tool call
-        // belongs to the surrounding turn, not the placeholder.
-        message.role == "assistant" && message.author.is_none() && message.invocations.is_empty()
+        // A token_count belongs to the nearest preceding assistant output in
+        // the same user turn. Tool-call-only and reasoning outputs are real
+        // model turns too: skipping them can move usage backwards onto an
+        // earlier reply or drop a tool-only turn entirely. Tool results are
+        // not model outputs, so the reverse scan passes over them to the
+        // assistant call that produced them.
+        message.role == "assistant"
     }
 
     pub(super) fn token_usage_from_payload(payload: &Value) -> Option<Value> {
@@ -33,41 +34,71 @@ impl CodexConnector {
         // `info.total_token_usage` is CUMULATIVE across the session and
         // must never be attached per turn (downstream sums would double
         // count). Legacy shapes carried the fields directly on the payload.
+        const COUNT_KEYS: &[&str] = &[
+            "input_tokens",
+            "uncached_input_tokens",
+            "output_tokens",
+            "cached_input_tokens",
+            "cache_read_input_tokens",
+            "cache_read_tokens",
+            "cache_write_input_tokens",
+            "cache_creation_input_tokens",
+            "cache_creation_tokens",
+            "reasoning_output_tokens",
+            "reasoning_tokens",
+            "thinking_tokens",
+            "total_tokens",
+        ];
+        let has_counts = |block: &Value| {
+            COUNT_KEYS
+                .iter()
+                .any(|key| block.get(key).is_some_and(Value::is_number))
+                || block.get("tokens").is_some_and(Value::is_number)
+        };
         let usage_block = payload
             .pointer("/info/last_token_usage")
-            .filter(|block| {
-                block.get("input_tokens").is_some() || block.get("output_tokens").is_some()
-            })
+            .filter(|block| has_counts(block))
             .unwrap_or(payload);
 
-        let input_tokens = usage_block.get("input_tokens").and_then(Value::as_i64);
-        let output_tokens = usage_block
-            .get("output_tokens")
-            .and_then(Value::as_i64)
-            .or_else(|| usage_block.get("tokens").and_then(Value::as_i64));
-
-        if input_tokens.is_none() && output_tokens.is_none() {
+        if !has_counts(usage_block) {
             return None;
         }
 
         let mut usage = serde_json::Map::new();
-        if let Some(input) = input_tokens {
-            usage.insert("input_tokens".to_string(), Value::from(input));
-        }
-        if let Some(output) = output_tokens {
-            usage.insert("output_tokens".to_string(), Value::from(output));
+        for key in COUNT_KEYS {
+            if key == &"output_tokens" {
+                // Legacy flat events used `tokens` for the output count.
+                if let Some(output) = usage_block
+                    .get("output_tokens")
+                    .filter(|v| v.is_number())
+                    .or_else(|| usage_block.get("tokens").filter(|v| v.is_number()))
+                {
+                    usage.insert("output_tokens".to_string(), output.clone());
+                }
+                continue;
+            }
+            if let Some(value) = usage_block.get(key).filter(|v| v.is_number()) {
+                usage.insert((*key).to_string(), value.clone());
+            }
         }
         // Codex reports prompt-cache hits as `cached_input_tokens`, a
         // SUBSET of input_tokens — NOT additive like Anthropic's
-        // cache_read/cache_creation split. Remapping it onto
-        // `cache_read_tokens` would make downstream totals double-count
-        // the cached portion, so the field is preserved verbatim instead
-        // (unknown keys are ignored by total computation).
-        if let Some(cache) = usage_block
-            .get("cached_input_tokens")
-            .and_then(Value::as_i64)
+        // cache_read/cache_creation split. The verbatim key is preserved so
+        // downstream inclusive-input arithmetic remains unchanged (D4).
+        // Service tier is not always nested inside the usage object in
+        // historical rollouts; keep the nearest explicit payload copy.
+        if let Some(service_tier) = usage_block
+            .get("service_tier")
+            .or_else(|| payload.pointer("/info/service_tier"))
+            .or_else(|| payload.get("service_tier"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|tier| !tier.is_empty())
         {
-            usage.insert("cached_input_tokens".to_string(), Value::from(cache));
+            usage.insert(
+                "service_tier".to_string(),
+                Value::String(service_tier.to_string()),
+            );
         }
         usage.insert("data_source".to_string(), Value::String("api".to_string()));
 

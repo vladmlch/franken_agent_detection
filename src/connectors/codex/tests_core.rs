@@ -9,6 +9,7 @@ use super::CodexConnector;
 use super::discovery::FileScanMetadata;
 use crate::connectors::Connector;
 use crate::connectors::scan::{DiscoveredSourceRole, ScanContext, ScanRoot};
+use crate::connectors::token_extraction::{TokenDataSource, extract_codex_tokens};
 
 // =====================================================
 // Constructor Tests
@@ -977,6 +978,85 @@ fn scan_sums_distinct_request_token_counts_and_skips_repeats() {
         .unwrap();
     assert_eq!(usage["input_tokens"].as_i64(), Some(12));
     assert_eq!(usage["output_tokens"].as_i64(), Some(24));
+}
+
+#[test]
+fn token_count_preserves_reasoning_service_tier_and_uncached_fields() {
+    let dir = TempDir::new().unwrap();
+    let codex_dir = dir.path().join(".codex");
+    let sessions = codex_dir.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+
+    let content = r#"{"type":"response_item","timestamp":"2026-06-14T02:45:00Z","payload":{"type":"message","role":"assistant","content":"Answer"}}
+{"type":"event_msg","timestamp":"2026-06-14T02:45:10Z","payload":{"type":"token_count","info":{"service_tier":"flex","last_token_usage":{"input_tokens":100,"uncached_input_tokens":70,"cached_input_tokens":30,"output_tokens":20,"reasoning_output_tokens":7,"total_tokens":127},"total_token_usage":{"total_tokens":127}}}}
+"#;
+    fs::write(sessions.join("rollout-rich-usage.jsonl"), content).unwrap();
+
+    let convs = CodexConnector::new()
+        .scan(&ScanContext::local_default(codex_dir, None))
+        .unwrap();
+    let usage = convs[0].messages[0]
+        .extra
+        .pointer("/cass/token_usage")
+        .unwrap();
+    assert_eq!(usage["input_tokens"], json!(100));
+    assert_eq!(usage["uncached_input_tokens"], json!(70));
+    assert_eq!(usage["cached_input_tokens"], json!(30));
+    assert_eq!(usage["output_tokens"], json!(20));
+    assert_eq!(usage["reasoning_output_tokens"], json!(7));
+    assert_eq!(usage["total_tokens"], json!(127));
+    assert_eq!(usage["service_tier"], json!("flex"));
+
+    let extracted = extract_codex_tokens(&convs[0].messages[0].extra);
+    assert_eq!(extracted.input_tokens, Some(100));
+    assert_eq!(extracted.output_tokens, Some(20));
+    assert_eq!(extracted.cache_read_tokens, Some(30));
+    assert_eq!(extracted.thinking_tokens, Some(7));
+    assert_eq!(extracted.service_tier.as_deref(), Some("flex"));
+    assert_eq!(extracted.data_source, TokenDataSource::Api);
+}
+
+#[test]
+fn token_counts_attach_to_tool_only_and_reasoning_turns_without_crossing_users() {
+    let dir = TempDir::new().unwrap();
+    let codex_dir = dir.path().join(".codex");
+    let sessions = codex_dir.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+
+    let content = r#"{"type":"response_item","timestamp":"2026-06-14T02:45:00Z","payload":{"type":"message","role":"user","content":"inspect"}}
+{"type":"response_item","timestamp":"2026-06-14T02:45:01Z","payload":{"type":"function_call","name":"exec_command","call_id":"call-1"}}
+{"type":"response_item","timestamp":"2026-06-14T02:45:02Z","payload":{"type":"function_call_output","call_id":"call-1","output":"file.txt"}}
+{"type":"event_msg","timestamp":"2026-06-14T02:45:03Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"output_tokens":2},"total_token_usage":{"total_tokens":12}}}}
+{"type":"event_msg","timestamp":"2026-06-14T02:45:04Z","payload":{"type":"agent_reasoning","text":"need one more check"}}
+{"type":"event_msg","timestamp":"2026-06-14T02:45:05Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":20,"output_tokens":4},"total_token_usage":{"total_tokens":36}}}}
+{"type":"response_item","timestamp":"2026-06-14T02:45:06Z","payload":{"type":"message","role":"user","content":"next question"}}
+{"type":"event_msg","timestamp":"2026-06-14T02:45:07Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":999,"output_tokens":888},"total_token_usage":{"total_tokens":1035}}}}
+"#;
+    fs::write(sessions.join("rollout-tool-only-usage.jsonl"), content).unwrap();
+
+    let convs = CodexConnector::new()
+        .scan(&ScanContext::local_default(codex_dir, None))
+        .unwrap();
+    let messages = &convs[0].messages;
+    assert_eq!(messages.len(), 5, "{messages:#?}");
+    assert_eq!(messages[1].role, "assistant");
+    assert!(!messages[1].invocations.is_empty());
+    assert_eq!(
+        messages[1].extra["cass"]["token_usage"]["input_tokens"],
+        json!(10)
+    );
+    assert_eq!(messages[2].role, "tool");
+    assert!(messages[2].extra.pointer("/cass/token_usage").is_none());
+    assert_eq!(messages[3].author.as_deref(), Some("reasoning"));
+    assert_eq!(
+        messages[3].extra["cass"]["token_usage"]["input_tokens"],
+        json!(20)
+    );
+    assert_eq!(messages[4].role, "user");
+    assert!(
+        messages[4].extra.pointer("/cass/token_usage").is_none(),
+        "a token_count after a user boundary must not attach backwards"
+    );
 }
 
 // =====================================================

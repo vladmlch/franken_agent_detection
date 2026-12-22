@@ -383,6 +383,43 @@ fn original_and_one_continuation_merge_in_order() {
 }
 
 #[test]
+fn unmatched_token_count_in_a_continuation_does_not_attach_to_the_original_segment() {
+    let fixture = Fixture::new();
+    let cwd = fixture.workspace();
+    fixture.write(
+        &format!("2026/11/12/{}", original_name(TS0)),
+        &[
+            meta("2026-11-12T21:40:18Z", &cwd),
+            user("2026-11-12T21:40:20Z", "first question"),
+            assistant("2026-11-12T21:41:00Z", "first answer"),
+        ],
+    );
+    fixture.write(
+        &format!("2026/11/12/{}", continuation_name(TS1, B1)),
+        &[
+            meta("2026-11-12T21:47:12Z", &cwd),
+            token_count("2026-11-12T21:47:13Z", 900, 120, 45),
+            assistant("2026-11-12T21:48:00Z", "second answer"),
+        ],
+    );
+
+    let convs = scan(&fixture.ctx(None));
+    assert_eq!(convs.len(), 1);
+    assert_eq!(
+        contents(&convs[0]),
+        ["first question", "first answer", "second answer"]
+    );
+    assert!(
+        convs[0]
+            .messages
+            .iter()
+            .all(|message| message.extra.pointer("/cass/token_usage").is_none()),
+        "usage must not leak backwards across a paginated segment boundary: {:#?}",
+        convs[0].messages
+    );
+}
+
+#[test]
 fn original_and_two_continuations_merge_in_filename_order() {
     let fixture = Fixture::new();
     let paths = fixture.three_segments();

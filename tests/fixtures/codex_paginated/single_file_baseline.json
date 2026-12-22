@@ -26,13 +26,6 @@
         "content": "first answer",
         "created_at": 1794519660000,
         "extra": {
-          "cass": {
-            "token_usage": {
-              "data_source": "api",
-              "input_tokens": 120,
-              "output_tokens": 45
-            }
-          },
           "payload": {
             "content": "first answer",
             "role": "assistant",
@@ -66,6 +59,13 @@
         "content": "[Tool: exec_command]",
         "created_at": 1794519680000,
         "extra": {
+          "cass": {
+            "token_usage": {
+              "data_source": "api",
+              "input_tokens": 120,
+              "output_tokens": 45
+            }
+          },
           "payload": {
             "arguments": "{\"cmd\":\"ls\"}",
             "call_id": "call-1",

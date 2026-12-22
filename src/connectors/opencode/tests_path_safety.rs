@@ -168,7 +168,10 @@ fn json_identity_must_match_the_flat_storage_filename() {
     .unwrap();
 
     let error = scan_error(&storage);
-    assert!(error.contains("unsafe OpenCode session id mismatch"), "{error}");
+    assert!(
+        error.contains("unsafe OpenCode session id mismatch"),
+        "{error}"
+    );
 }
 
 #[cfg(unix)]
@@ -281,8 +284,7 @@ fn invalid_message_stem_is_recorded_once_across_freshness_and_load() {
     )
     .unwrap();
 
-    let mut failures =
-        crate::connectors::checked_scan::ScanFailures::sources("OpenCode test");
+    let mut failures = crate::connectors::checked_scan::ScanFailures::sources("OpenCode test");
     assert!(session_has_updates(
         &session_file,
         &storage.join("message"),
@@ -290,13 +292,9 @@ fn invalid_message_stem_is_recorded_once_across_freshness_and_load() {
         Some(i64::MAX),
         &mut failures
     ));
-    let messages = load_messages_with_exclusions(
-        &message_dir,
-        &storage.join("part"),
-        &[],
-        &mut failures,
-    )
-    .unwrap();
+    let messages =
+        load_messages_with_exclusions(&message_dir, &storage.join("part"), &[], &mut failures)
+            .unwrap();
     assert!(messages.is_empty());
 
     let rendered = format!("{:#}", failures.finish().unwrap_err());

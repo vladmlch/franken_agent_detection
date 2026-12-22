@@ -343,7 +343,10 @@ impl ChatGptConnector {
     ) -> Vec<PathBuf> {
         let mut files = Vec::new();
         for entry in super::checked_scan::checked_walk(
-            dir_path, 1, |path| path_is_excluded(path, excluded_paths), failures,
+            dir_path,
+            1,
+            |path| path_is_excluded(path, excluded_paths),
+            failures,
         ) {
             if !entry.file_type().is_file() {
                 continue;
@@ -573,25 +576,15 @@ impl ChatGptConnector {
 
                 // Get content
                 let content_val = msg.get("content");
-                let raw_content_str = content_val
-                    .and_then(|c| c.get("parts"))
-                    .and_then(|p| p.as_array())
-                    .map_or_else(
-                        || {
-                            content_val
-                                .and_then(|c| c.get("text"))
-                                .and_then(|t| t.as_str())
-                                .map(str::to_string)
-                                .unwrap_or_default()
-                        },
-                        |parts| {
-                            parts
-                                .iter()
-                                .filter_map(|p| p.as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        },
-                    );
+                let raw_content_str = content_val.map_or_else(String::new, |content| {
+                    content
+                        .get("parts")
+                        .filter(|parts| parts.is_array() || parts.is_object())
+                        .map_or_else(
+                            || Self::flatten_typed_content(content),
+                            Self::flatten_typed_content,
+                        )
+                });
 
                 let invocations = Self::extract_message_invocations(msg, role, &raw_content_str);
                 let content_str = if raw_content_str.trim().is_empty() {
@@ -641,10 +634,13 @@ impl ChatGptConnector {
                 if let Some(obj) = extra.as_object_mut() {
                     let cass = obj.entry("cass").or_insert_with(|| serde_json::json!({}));
                     if let Some(cass) = cass.as_object_mut() {
-                        cass.insert("chatgpt_graph".into(), serde_json::json!({
-                            "node_id": node_id,
-                            "parent_id": parent,
-                        }));
+                        cass.insert(
+                            "chatgpt_graph".into(),
+                            serde_json::json!({
+                                "node_id": node_id,
+                                "parent_id": parent,
+                            }),
+                        );
                         if !invocations.is_empty() {
                             cass.insert("tool_call_count".into(), Value::from(invocations.len()));
                         }
@@ -678,8 +674,10 @@ impl ChatGptConnector {
                     continue;
                 }
 
-                let raw_content = item.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                let invocations = Self::extract_message_invocations(item, role, raw_content);
+                let raw_content = item
+                    .get("content")
+                    .map_or_else(String::new, Self::flatten_typed_content);
+                let invocations = Self::extract_message_invocations(item, role, &raw_content);
                 let content = if raw_content.trim().is_empty() {
                     if invocations.is_empty() {
                         continue;
@@ -690,7 +688,7 @@ impl ChatGptConnector {
                         .collect::<Vec<_>>()
                         .join("\n")
                 } else {
-                    raw_content.to_string()
+                    raw_content
                 };
 
                 let created_at = item
@@ -766,6 +764,124 @@ impl ChatGptConnector {
             }),
             messages,
         }))
+    }
+
+    /// Flatten the string/array/object content shapes ChatGPT writes for both
+    /// exported `messages[].content` arrays and graph `content.parts` entries.
+    ///
+    /// Only explicit text-bearing fields are surfaced. Opaque media/file payloads
+    /// are ignored rather than replaced with invented prose, while typed tool
+    /// blocks keep the established compact marker so text adjacent to a tool
+    /// call is not discarded with the rest of the block array. Traversal and
+    /// output are bounded so hostile nested fragments cannot amplify a small
+    /// source into unbounded recursion or memory use.
+    fn flatten_typed_content(value: &Value) -> String {
+        const MAX_DEPTH: usize = 16;
+        const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+        fn append_segment(out: &mut String, segment: &str) {
+            if segment.is_empty() || out.len() >= MAX_OUTPUT_BYTES {
+                return;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let remaining = MAX_OUTPUT_BYTES.saturating_sub(out.len());
+            if segment.len() <= remaining {
+                out.push_str(segment);
+            } else {
+                let mut end = remaining.min(segment.len());
+                while !segment.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&segment[..end]);
+            }
+        }
+
+        fn object_type(item: &Value) -> Option<&str> {
+            item.get("type")
+                .or_else(|| item.get("content_type"))
+                .and_then(Value::as_str)
+        }
+
+        fn is_opaque_media_type(kind: Option<&str>) -> bool {
+            kind.is_some_and(|kind| {
+                matches!(
+                    kind,
+                    "audio"
+                        | "input_audio"
+                        | "image"
+                        | "image_url"
+                        | "input_image"
+                        | "video"
+                        | "file"
+                        | "binary"
+                        | "asset"
+                        | "multimodal"
+                )
+            })
+        }
+
+        fn flatten_into(value: &Value, depth: usize, out: &mut String) {
+            if depth > MAX_DEPTH || out.len() >= MAX_OUTPUT_BYTES {
+                return;
+            }
+            if let Some(text) = value.as_str() {
+                append_segment(out, text);
+                return;
+            }
+            if let Some(items) = value.as_array() {
+                for item in items {
+                    flatten_into(item, depth + 1, out);
+                }
+                return;
+            }
+            if !value.is_object() {
+                return;
+            }
+
+            let kind = object_type(value);
+            // Text/transcript fields are explicit textual representations even
+            // when the surrounding block is audio or multimodal. Arrays/objects
+            // under them are flattened recursively for structured text blocks.
+            for key in ["text", "transcript"] {
+                if let Some(text) = value.get(key) {
+                    flatten_into(text, depth + 1, out);
+                }
+            }
+
+            // `content` is structural in OpenAI content-part arrays and in
+            // ChatGPT's nested typed blocks. For media blobs, however, a string
+            // in this field is commonly opaque bytes/base64 rather than prose;
+            // never surface those bytes as conversation text.
+            if let Some(content) = value.get("content")
+                && !(is_opaque_media_type(kind) && content.is_string())
+            {
+                flatten_into(content, depth + 1, out);
+            }
+            if let Some(parts) = value.get("parts") {
+                flatten_into(parts, depth + 1, out);
+            }
+
+            // Tool blocks are not prose, but a compact marker preserves the
+            // turn boundary in legacy consumers that only read `content`; the
+            // structured invocation remains the authoritative representation.
+            if matches!(kind, Some("tool_use" | "tool_call"))
+                && value.get("text").is_none()
+                && value.get("transcript").is_none()
+            {
+                let name = value
+                    .get("name")
+                    .or_else(|| value.pointer("/function/name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                append_segment(out, &format!("[Tool: {name}]"));
+            }
+        }
+
+        let mut out = String::new();
+        flatten_into(value, 0, &mut out);
+        out
     }
 
     fn extract_message_invocations(
@@ -875,9 +991,15 @@ impl ChatGptConnector {
             });
         }
 
-        // 4. Content block arrays (tool_use)
-        if let Some(blocks) = msg.get("content").filter(|v| v.is_array()) {
-            invocations.extend(extract_invocations_from_content_blocks(blocks));
+        // 4. Content block arrays (tool_use), including ChatGPT graph
+        // `content.parts` arrays and wrapper blocks that carry nested parts.
+        if let Some(content) = msg.get("content") {
+            if content.is_array() {
+                invocations.extend(extract_invocations_from_content_blocks(content));
+            }
+            if let Some(parts) = content.get("parts").filter(|v| v.is_array()) {
+                invocations.extend(extract_invocations_from_content_blocks(parts));
+            }
         }
 
         unwrap_skill_invocations(&mut invocations);

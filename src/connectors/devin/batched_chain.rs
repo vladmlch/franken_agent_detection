@@ -24,7 +24,7 @@ pub(super) fn load_main_chain_batched(
         )
         .with_context(|| format!("failed to query Devin message_nodes for {session_id}"))?;
     let parents: HashMap<i64, Option<i64>> = edges.iter().copied().collect();
-    let order = walk_main_chain(&parents, tip);
+    let order = walk_main_chain(&parents, tip)?;
     let mut nodes = Vec::with_capacity(order.len());
     for ids in order.chunks(NODE_BATCH) {
         let placeholders = (0..ids.len())

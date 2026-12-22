@@ -199,8 +199,7 @@ impl CursorConnector {
 
     #[cfg(test)]
     pub(super) fn find_db_files(base: &Path) -> Vec<PathBuf> {
-        let mut failures =
-            crate::connectors::checked_scan::ScanFailures::sources("Cursor test");
+        let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Cursor test");
         let files = Self::find_db_files_checked(base, &mut failures);
         failures.finish().unwrap();
         files

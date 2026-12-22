@@ -497,7 +497,8 @@ pub(super) fn record_to_message(rec: &Value) -> Option<NormalizedMessage> {
                 // message content, the same way ERROR_MESSAGE does.
                 let body =
                     if content.trim().is_empty() && thinking.is_none() && invocations.is_empty() {
-                        let error = rec.get("error")
+                        let error = rec
+                            .get("error")
                             .and_then(Value::as_str)
                             .filter(|s| !s.trim().is_empty());
                         let has_media = rec

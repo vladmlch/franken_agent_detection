@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead};
@@ -17,7 +17,7 @@ use super::scan::{
     SourceScanHooks,
 };
 use super::utils::{
-    MAX_SCAN_FILE_BYTES, env_path_nonempty, excluded_scan_paths_from_env,
+    MAX_SCAN_FILE_BYTES, env_path_nonempty, excluded_scan_paths_from_env, file_identity_key,
     is_injected_context_message, path_is_excluded, unwrap_skill_invocations,
 };
 use super::{
@@ -328,7 +328,11 @@ impl GeminiConnector {
     /// Structure: `~/.gemini/tmp/<project>/chats/session-*.{json,jsonl}`.
     #[cfg(test)]
     fn session_files(root: &Path) -> Vec<PathBuf> {
-        Self::session_files_checked(root, &[], &mut super::checked_scan::ScanFailures::sources("Gemini"))
+        Self::session_files_checked(
+            root,
+            &[],
+            &mut super::checked_scan::ScanFailures::sources("Gemini"),
+        )
     }
 
     fn session_files_checked(
@@ -346,7 +350,10 @@ impl GeminiConnector {
 
         let mut files = Vec::new();
         for entry in super::checked_scan::checked_walk(
-            root, usize::MAX, |path| path_is_excluded(path, excluded_paths), failures,
+            root,
+            usize::MAX,
+            |path| path_is_excluded(path, excluded_paths),
+            failures,
         ) {
             if !entry.file_type().is_file() {
                 continue;
@@ -415,6 +422,8 @@ impl GeminiConnector {
 
         roots.sort_by(|a, b| a.path.cmp(&b.path));
         roots.dedup_by(|a, b| a.path == b.path);
+        let mut seen_root_identities = HashSet::new();
+        roots.retain(|root| seen_root_identities.insert(file_identity_key(&root.path)));
         roots
     }
 
@@ -422,11 +431,15 @@ impl GeminiConnector {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut failures = super::checked_scan::ScanFailures::sources("Gemini discovery");
         let mut out = Vec::new();
+        let mut seen_file_identities = HashSet::new();
         for root in Self::source_roots(ctx) {
             if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
             for file in Self::session_files_checked(&root.path, &excluded_paths, &mut failures) {
+                if !seen_file_identities.insert(file_identity_key(&file)) {
+                    continue;
+                }
                 if path_is_excluded(&file, &excluded_paths)
                     || !file_modified_since(&file, ctx.since_ts)
                 {
@@ -571,7 +584,10 @@ impl GeminiConnector {
         let file_handle = super::utils::open_regular_no_follow(file)
             .with_context(|| format!("open Gemini session {}", file.display()))?;
         if file_handle.metadata()?.len() > MAX_SCAN_FILE_BYTES {
-            bail!("Gemini session {} exceeds the scan size cap", file.display());
+            bail!(
+                "Gemini session {} exceeds the scan size cap",
+                file.display()
+            );
         }
         let reader = std::io::BufReader::new(file_handle);
         let is_jsonl = file
@@ -1083,15 +1099,23 @@ fn scan_gemini_with_hooks(
     let excluded_paths = excluded_scan_paths_from_env()?;
     let roots: Vec<ScanRoot> = GeminiConnector::source_roots(ctx);
     let mut failures = super::checked_scan::ScanFailures::sources("Gemini");
+    let mut seen_file_identities = HashSet::new();
 
     for root in roots {
         if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
             continue;
         }
 
-        let files = GeminiConnector::session_files_checked(&root.path, &excluded_paths, &mut failures);
+        let files =
+            GeminiConnector::session_files_checked(&root.path, &excluded_paths, &mut failures);
 
         for file in files {
+            // One canonical file identity per scan invocation: symlinked,
+            // non-normalized, or overlapping roots may enumerate the same
+            // session through different path spellings.
+            if !seen_file_identities.insert(file_identity_key(&file)) {
+                continue;
+            }
             // Skip files excluded or not modified since last scan (incremental indexing)
             if path_is_excluded(&file, &excluded_paths) || !file_modified_since(&file, ctx.since_ts)
             {

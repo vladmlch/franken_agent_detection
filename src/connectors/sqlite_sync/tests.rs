@@ -1668,7 +1668,10 @@ fn same_process_live_wal_writer_falls_back_without_mutating_shm_read_marks() {
     let Err(err) = open_external_strict_in_place(&db) else {
         panic!("same-process live WAL writer must refuse in-place open");
     };
-    assert!(matches!(err, SqliteError::BusyRecovery), "unexpected: {err:?}");
+    assert!(
+        matches!(err, SqliteError::BusyRecovery),
+        "unexpected: {err:?}"
+    );
     assert_eq!(quad_state(&db), before, "strict refusal must not touch shm");
 
     let conn = open_read_only_with_snapshot_fallback(db.to_string_lossy().as_ref())
@@ -1680,7 +1683,11 @@ fn same_process_live_wal_writer_falls_back_without_mutating_shm_read_marks() {
     values.sort_unstable();
     assert_eq!(values, vec![1, 2]);
     drop(conn);
-    assert_eq!(quad_state(&db), before, "reader must preserve db/wal/shm bytes");
+    assert_eq!(
+        quad_state(&db),
+        before,
+        "reader must preserve db/wal/shm bytes"
+    );
     assert_eq!(directory_names(&db), before_names);
     drop(writer);
 }

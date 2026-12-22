@@ -35,7 +35,9 @@ use super::tests_support::{
     write_part, write_session,
 };
 use crate::connectors::Connector;
+use crate::connectors::scan::{ScanContext, ScanRoot};
 use crate::connectors::sqlite_sync::{ConnectionExt, RowExt, params};
+use crate::types::Origin;
 
 #[test]
 fn sqlite_v2_session_only_in_session_v2_is_indexed_in_seq_order() {
@@ -1300,4 +1302,87 @@ fn sqlite_scan_reports_schema_drift_as_a_scan_error() {
         chain.contains("opencode.db"),
         "schema drift must name the failing store: {chain}"
     );
+}
+
+fn insert_v1_session(conn: &crate::connectors::sqlite_sync::Connection, id: &str, title: &str) {
+    conn.execute_compat(
+        "INSERT INTO session (id, project_id, title, directory) VALUES (?1, ?2, ?3, ?4)",
+        params![id, "proj-1", title, "/work/project"],
+    )
+    .unwrap();
+}
+
+#[test]
+fn stale_migrated_v2_stub_does_not_shadow_fresh_v1_session_with_same_id() {
+    let dir = TempDir::new().unwrap();
+    let db_path = create_test_sqlite_db(dir.path());
+    add_opencode_v2_tables(&db_path, true);
+    let conn = open_test_connection(&db_path);
+    let sid = "migrated-stale-then-fresh";
+    // The 2.x duplicate is known-stale and must fail incremental validation
+    // without claiming the id. The retained 1.x row is fresh and valid.
+    insert_v2_session(&conn, sid, "stale migrated 2.x row", 1_700_000_100_000);
+    conn.execute_compat(
+        "INSERT INTO session (id, project_id, title, directory, time_created, time_updated)          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            sid,
+            "proj-1",
+            "fresh retained 1.x row",
+            "/work/project",
+            1_800_000_000_000_i64,
+            1_800_000_000_000_i64
+        ],
+    )
+    .unwrap();
+    insert_v1_text_message(&conn, sid, "msg-valid", "user", "the fresh v1 transcript");
+    drop(conn);
+
+    let convs =
+        OpenCodeConnector::extract_from_sqlite(&db_path, Some(1_800_000_000_000), None).unwrap();
+    assert_eq!(convs.len(), 1);
+    assert_eq!(convs[0].external_id.as_deref(), Some(sid));
+    assert_eq!(convs[0].metadata["opencode_schema"], json!("v1"));
+    assert_eq!(convs[0].messages[0].content, "the fresh v1 transcript");
+}
+
+#[test]
+fn same_sqlite_session_id_in_independent_remote_stores_does_not_shadow_either_store() {
+    let state = TempDir::new().unwrap();
+    let sid = "shared-sqlite-cross-origin-session";
+    let mut roots = Vec::new();
+    let mut fixtures = Vec::new();
+
+    for (host, text) in [
+        ("host-a", "sqlite transcript on host A"),
+        ("host-b", "sqlite transcript on host B"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let db_path = create_test_sqlite_db(dir.path());
+        let conn = open_test_connection(&db_path);
+        insert_v1_session(&conn, sid, "cross-origin sqlite session");
+        insert_v1_text_message(&conn, sid, &format!("msg-{host}"), "user", text);
+        drop(conn);
+        roots.push(ScanRoot::remote(
+            db_path,
+            Origin::remote_with_host(host, host),
+            None,
+        ));
+        fixtures.push((dir, text));
+    }
+
+    let ctx = ScanContext::with_roots(state.path().to_path_buf(), roots, None)
+        .without_local_default_stores();
+    let convs = OpenCodeConnector::new().scan(&ctx).unwrap();
+    assert_eq!(convs.len(), 2);
+    for (_, text) in &fixtures {
+        assert!(
+            convs.iter().any(|conversation| {
+                conversation
+                    .messages
+                    .iter()
+                    .any(|message| message.content.contains(text))
+            }),
+            "missing sqlite transcript containing {text}"
+        );
+    }
 }

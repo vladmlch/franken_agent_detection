@@ -16,8 +16,8 @@ use super::utils::{
 use super::{Connector, franken_detection_for_connector};
 use crate::types::{DetectionResult, NormalizedConversation};
 
-mod session;
 mod dependencies;
+mod session;
 #[cfg(test)]
 mod tests;
 mod title_db;
@@ -213,8 +213,7 @@ impl QoderConnector {
 
     #[cfg(test)]
     fn main_session_files(scan_target: &Path) -> Vec<PathBuf> {
-        let mut failures =
-            crate::connectors::checked_scan::ScanFailures::sources("Qoder test");
+        let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Qoder test");
         let files = Self::main_session_files_checked(scan_target, &mut failures);
         failures.finish().unwrap();
         files
@@ -374,8 +373,16 @@ impl QoderConnector {
                     .then(|| session_sidecar_path(&path))
                     .flatten()
                     .filter(|sidecar| !path_is_excluded(sidecar, &excluded_paths));
-                let title_sources = if is_subagent { Vec::new() } else {
-                    dependencies::title_store_sources(ctx, &root, &path, &excluded_paths, resolve_title_db)
+                let title_sources = if is_subagent {
+                    Vec::new()
+                } else {
+                    dependencies::title_store_sources(
+                        ctx,
+                        &root,
+                        &path,
+                        &excluded_paths,
+                        resolve_title_db,
+                    )
                 };
                 if !source_modified_since(&path, sidecar.as_deref(), ctx.since_ts)
                     && !dependencies::modified_since(&title_sources, ctx.since_ts)
@@ -447,7 +454,8 @@ fn scan_qoder_with_title_resolver(
     let mut read_failures = SourceReadFailures::default();
     let mut traversal_failures = crate::connectors::checked_scan::ScanFailures::sources("Qoder");
     let mut task_cache: HashMap<PathBuf, TaskSidecarIndex> = HashMap::new();
-    let mut title_db_cache: HashMap<PathBuf, (Vec<DiscoveredSourceFile>, HashMap<String, String>)> = HashMap::new();
+    let mut title_db_cache: HashMap<PathBuf, (Vec<DiscoveredSourceFile>, HashMap<String, String>)> =
+        HashMap::new();
 
     for root in roots {
         if !root.path.exists() {
@@ -469,8 +477,16 @@ fn scan_qoder_with_title_resolver(
                 .then(|| session_sidecar_path(&path))
                 .flatten()
                 .filter(|sidecar| !path_is_excluded(sidecar, excluded_paths));
-            let title_sources = if is_subagent { Vec::new() } else {
-                dependencies::title_store_sources(ctx, &root, &path, excluded_paths, resolve_title_db)
+            let title_sources = if is_subagent {
+                Vec::new()
+            } else {
+                dependencies::title_store_sources(
+                    ctx,
+                    &root,
+                    &path,
+                    excluded_paths,
+                    resolve_title_db,
+                )
             };
             if !source_modified_since(&path, sidecar.as_deref(), ctx.since_ts)
                 && !dependencies::modified_since(&title_sources, ctx.since_ts)
@@ -629,8 +645,16 @@ fn scan_qoder_with_title_resolver(
             root.apply_workspace_rewrite(&mut conv);
             on_conversation(conv)?;
 
-            let current_title_sources = if is_subagent { Vec::new() } else {
-                dependencies::title_store_sources(ctx, &root, &path, excluded_paths, resolve_title_db)
+            let current_title_sources = if is_subagent {
+                Vec::new()
+            } else {
+                dependencies::title_store_sources(
+                    ctx,
+                    &root,
+                    &path,
+                    excluded_paths,
+                    resolve_title_db,
+                )
             };
             let changed = dependencies::changed(&title_sources, &current_title_sources)
                 || discovered.fs_metadata_changed()
@@ -645,7 +669,10 @@ fn scan_qoder_with_title_resolver(
             } else {
                 hooks.complete(&SourceCompletion {
                     source: discovered,
-                    required_sidecars: sidecar_discovered.into_iter().chain(title_sources).collect(),
+                    required_sidecars: sidecar_discovered
+                        .into_iter()
+                        .chain(title_sources)
+                        .collect(),
                     conversations_emitted: 1,
                 })?;
             }

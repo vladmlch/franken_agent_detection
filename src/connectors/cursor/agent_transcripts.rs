@@ -145,7 +145,9 @@ impl CursorConnector {
             if !root.path.exists() || path_is_excluded(&root.path, excluded_paths) {
                 continue;
             }
-            for transcript in Self::agent_transcript_files_checked(&root.path, excluded_paths, failures) {
+            for transcript in
+                Self::agent_transcript_files_checked(&root.path, excluded_paths, failures)
+            {
                 if path_is_excluded(&transcript, excluded_paths) {
                     continue;
                 }

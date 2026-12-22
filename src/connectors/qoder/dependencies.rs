@@ -1,9 +1,9 @@
 //! Declare exactly the admitted title-store files before reading them.
 
-use std::path::{Path, PathBuf};
 use crate::connectors::file_modified_since;
 use crate::connectors::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
 use crate::connectors::utils::path_is_excluded;
+use std::path::{Path, PathBuf};
 
 pub(super) fn title_store_sources(
     ctx: &ScanContext,
@@ -14,12 +14,19 @@ pub(super) fn title_store_sources(
 ) -> Vec<DiscoveredSourceFile> {
     const SIDECARS: [(&str, bool); 3] = [("-wal", true), ("-shm", false), ("-journal", true)];
 
-    if !cfg!(any(feature = "cursor", feature = "opencode", feature = "devin", feature = "qoder-sqlite"))
-        || !ctx.allow_local_default_stores || root.origin.is_remote()
+    if !cfg!(any(
+        feature = "cursor",
+        feature = "opencode",
+        feature = "devin",
+        feature = "qoder-sqlite"
+    )) || !ctx.allow_local_default_stores
+        || root.origin.is_remote()
     {
         return Vec::new();
     }
-    let Some(db) = resolve(transcript) else { return Vec::new(); };
+    let Some(db) = resolve(transcript) else {
+        return Vec::new();
+    };
     let mut candidates = Vec::with_capacity(1 + SIDECARS.len());
     candidates.push((db.clone(), true, DiscoveredSourceRole::SqliteDatabase));
     for (suffix, include_when_absent) in SIDECARS {
@@ -33,7 +40,9 @@ pub(super) fn title_store_sources(
     }
     // Excluding any SQLite companion withdraws the whole optional store:
     // the SQLite reader must never discover and read that companion itself.
-    if candidates.iter().any(|(path, _, _)| path_is_excluded(path, excluded_paths))
+    if candidates
+        .iter()
+        .any(|(path, _, _)| path_is_excluded(path, excluded_paths))
         || !std::fs::symlink_metadata(&db).is_ok_and(|metadata| metadata.is_file())
     {
         return Vec::new();
@@ -50,7 +59,9 @@ pub(super) fn title_store_sources(
 pub(super) fn existing_sources(
     sources: Vec<DiscoveredSourceFile>,
 ) -> impl Iterator<Item = DiscoveredSourceFile> {
-    sources.into_iter().filter(|source| source.source_path.is_file())
+    sources
+        .into_iter()
+        .filter(|source| source.source_path.is_file())
 }
 
 pub(super) fn modified_since(sources: &[DiscoveredSourceFile], since: Option<i64>) -> bool {

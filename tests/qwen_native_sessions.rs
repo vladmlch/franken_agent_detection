@@ -838,3 +838,114 @@ fn large_sessions_keep_full_native_metadata_content_identity_and_usage() {
         );
     }
 }
+
+#[test]
+fn late_usage_fragment_on_early_turn_merges_without_truncating_dialogue_tail() {
+    let mut late_usage = record("assistant", Some("user"), "assistant", &[]);
+    late_usage["timestamp"] = "2026-10-10T12:00:05Z".into();
+    late_usage["usageMetadata"] =
+        json!({ "promptTokenCount": 10, "candidatesTokenCount": 7, "totalTokenCount": 17 });
+
+    let fixture = Fixture::new(&[
+        text_record("user", None, "user", "First question"),
+        text_record("assistant", Some("user"), "assistant", "First answer"),
+        text_record("next-user", Some("assistant"), "user", "Follow-up"),
+        text_record(
+            "next-assistant",
+            Some("next-user"),
+            "assistant",
+            "Follow-up answer",
+        ),
+        late_usage,
+    ]);
+
+    let conversations = fixture.scan();
+    assert_eq!(
+        message_ids(&conversations[0]),
+        ["user", "assistant", "next-user", "next-assistant"]
+    );
+    assert_eq!(
+        conversations[0].metadata["active_leaf_uuid"],
+        "next-assistant"
+    );
+    let assistant = conversations[0]
+        .messages
+        .iter()
+        .find(|message| message.extra["uuid"] == "assistant")
+        .unwrap();
+    assert_eq!(assistant.extra["usageMetadata"]["totalTokenCount"], 17);
+    fixture.assert_unchanged();
+}
+
+#[test]
+fn late_duplicate_on_inactive_branch_leaf_does_not_rewrite_active_branch() {
+    let mut late_fragment = record("main-answer", Some("user"), "assistant", &[]);
+    late_fragment["timestamp"] = "2026-10-10T12:00:06Z".into();
+    late_fragment["usageMetadata"] =
+        json!({ "promptTokenCount": 4, "candidatesTokenCount": 5, "totalTokenCount": 9 });
+
+    let fixture = Fixture::new(&[
+        text_record("user", None, "user", "Root question"),
+        text_record(
+            "main-answer",
+            Some("user"),
+            "assistant",
+            "Main branch answer",
+        ),
+        text_record(
+            "alt-user",
+            Some("user"),
+            "user",
+            "Alternate branch question",
+        ),
+        text_record(
+            "alt-answer",
+            Some("alt-user"),
+            "assistant",
+            "Alternate branch answer",
+        ),
+        late_fragment,
+    ]);
+
+    let conversations = fixture.scan();
+    assert_eq!(
+        message_ids(&conversations[0]),
+        ["user", "alt-user", "alt-answer"],
+        "a late fragment of an inactive branch turn is not a new branch position"
+    );
+    assert_eq!(conversations[0].metadata["active_leaf_uuid"], "alt-answer");
+    fixture.assert_unchanged();
+}
+
+#[test]
+fn genuine_rewind_branch_switch_still_moves_active_leaf_to_new_branch() {
+    let fixture = Fixture::new(&[
+        text_record("user", None, "user", "Original question"),
+        text_record("assistant", Some("user"), "assistant", "Original answer"),
+        text_record("abandoned", Some("assistant"), "user", "Abandoned branch"),
+        system_record(
+            "rewind",
+            Some("assistant"),
+            "rewind",
+            json!({ "truncatedCount": 1 }),
+        ),
+        text_record("replacement", Some("rewind"), "user", "Replacement branch"),
+        text_record(
+            "replacement-answer",
+            Some("replacement"),
+            "assistant",
+            "Replacement answer",
+        ),
+    ]);
+
+    let conversations = fixture.scan();
+    assert_eq!(
+        message_ids(&conversations[0]),
+        ["user", "assistant", "replacement", "replacement-answer"]
+    );
+    assert_eq!(
+        conversations[0].metadata["active_leaf_uuid"],
+        "replacement-answer"
+    );
+    fixture.assert_unchanged();
+}

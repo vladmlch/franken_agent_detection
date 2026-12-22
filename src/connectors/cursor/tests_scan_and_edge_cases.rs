@@ -13,6 +13,7 @@ use super::tests_support::create_test_db;
 use crate::connectors::Connector;
 use crate::connectors::scan::{ScanContext, ScanRoot};
 use crate::connectors::sqlite_sync::{Connection, ConnectionExt, RowExt, params};
+use crate::types::Origin;
 
 // =========================================================================
 // Detection tests
@@ -978,3 +979,181 @@ fn since_ts_filtering_skips_old_conversations() {
 // The original cass test mutated HOME to validate default detection behavior.
 // Rust 2024 marks process-wide environment mutation as unsafe, and this crate
 // forbids unsafe code globally. Keep behavior covered by explicit-root tests.
+
+#[test]
+fn same_composer_id_in_independent_origins_does_not_shadow_either_store() {
+    let tmp = TempDir::new().unwrap();
+    let sid = "00000000-0000-4000-8000-00000000f041";
+    let mut roots = Vec::new();
+
+    for (name, host, text) in [
+        ("profile-a", "host-a", "composer from host A"),
+        ("profile-b", "host-b", "composer from host B"),
+    ] {
+        let root_path = tmp.path().join(name);
+        let db_path = root_path.join("globalStorage").join("state.vscdb");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = create_test_db(&db_path);
+        let value = json!({ "text": text }).to_string();
+        conn.execute_compat(
+            "INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)",
+            params![format!("composerData:{sid}").as_str(), value.as_str()],
+        )
+        .unwrap();
+        drop(conn);
+        roots.push(ScanRoot::remote(
+            root_path,
+            Origin::remote_with_host(host, host),
+            None,
+        ));
+    }
+
+    let ctx = ScanContext::with_roots(tmp.path().join("state"), roots, None)
+        .without_local_default_stores();
+    let convs = CursorConnector::new().scan(&ctx).unwrap();
+    assert_eq!(
+        convs.len(),
+        2,
+        "origin-scoped dedupe must keep both independent composers"
+    );
+    let contents: HashSet<String> = convs
+        .iter()
+        .flat_map(|conversation| conversation.messages.iter())
+        .map(|message| message.content.clone())
+        .collect();
+    assert!(contents.iter().any(|content| content.contains("host A")));
+    assert!(contents.iter().any(|content| content.contains("host B")));
+    assert!(
+        convs
+            .iter()
+            .all(|conversation| conversation.external_id.as_deref() == Some(sid))
+    );
+}
+
+#[test]
+fn same_composer_id_in_independent_local_profiles_does_not_shadow_either_store() {
+    let tmp = TempDir::new().unwrap();
+    let sid = "00000000-0000-4000-8000-00000000f042";
+    let mut roots = Vec::new();
+
+    for (name, text) in [
+        ("local-profile-a", "composer from local profile A"),
+        ("local-profile-b", "composer from local profile B"),
+    ] {
+        let root_path = tmp.path().join(name);
+        let db_path = root_path.join("globalStorage").join("state.vscdb");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = create_test_db(&db_path);
+        let value = json!({ "text": text }).to_string();
+        conn.execute_compat(
+            "INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)",
+            params![format!("composerData:{sid}").as_str(), value.as_str()],
+        )
+        .unwrap();
+        drop(conn);
+        // Both roots intentionally use the same local Origin: the configured
+        // profile root itself is the independent store namespace.
+        roots.push(ScanRoot::local(root_path));
+    }
+
+    let ctx = ScanContext::with_roots(tmp.path().join("state"), roots, None)
+        .without_local_default_stores();
+    let convs = CursorConnector::new().scan(&ctx).unwrap();
+    assert_eq!(
+        convs.len(),
+        2,
+        "profile-scoped dedupe must keep both independent local composers"
+    );
+    let contents: HashSet<String> = convs
+        .iter()
+        .flat_map(|conversation| conversation.messages.iter())
+        .map(|message| message.content.clone())
+        .collect();
+    assert!(
+        contents
+            .iter()
+            .any(|content| content.contains("local profile A"))
+    );
+    assert!(
+        contents
+            .iter()
+            .any(|content| content.contains("local profile B"))
+    );
+}
+
+#[test]
+fn same_profile_composer_id_dedupes_across_explicit_global_and_workspace_db_roots() {
+    let tmp = TempDir::new().unwrap();
+    let sid = "00000000-0000-4000-8000-00000000f043";
+    let profile = tmp.path().join("Cursor/User");
+    let global_db = profile.join("globalStorage/state.vscdb");
+    let workspace_db = profile.join("workspaceStorage/workspace-one/state.vscdb");
+
+    for db_path in [&global_db, &workspace_db] {
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = create_test_db(db_path);
+        let value = json!({ "text": "same profile composer copy" }).to_string();
+        conn.execute_compat(
+            "INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)",
+            params![format!("composerData:{sid}").as_str(), value.as_str()],
+        )
+        .unwrap();
+        drop(conn);
+    }
+
+    let ctx = ScanContext::with_roots(
+        tmp.path().join("state"),
+        vec![ScanRoot::local(global_db), ScanRoot::local(workspace_db)],
+        None,
+    )
+    .without_local_default_stores();
+    let convs = CursorConnector::new().scan(&ctx).unwrap();
+    assert_eq!(
+        convs.len(),
+        1,
+        "globalStorage and workspaceStorage spellings of one profile remain one namespace"
+    );
+    assert_eq!(convs[0].external_id.as_deref(), Some(sid));
+}
+
+#[test]
+fn same_profile_composer_id_dedupes_across_remote_mirror_store_roots() {
+    let tmp = TempDir::new().unwrap();
+    let sid = "00000000-0000-4000-8000-00000000f044";
+    let workspace_container = tmp.path().join("mirror-workspace");
+    let global_container = tmp.path().join("mirror-global");
+    let workspace_db = workspace_container.join("ws1/state.vscdb");
+    let global_db = global_container.join("globalStorage/state.vscdb");
+
+    for db_path in [&workspace_db, &global_db] {
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = create_test_db(db_path);
+        let value = json!({ "text": "same remote profile composer copy" }).to_string();
+        conn.execute_compat(
+            "INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)",
+            params![format!("composerData:{sid}").as_str(), value.as_str()],
+        )
+        .unwrap();
+        drop(conn);
+    }
+
+    let origin = Origin::remote("laptop");
+    let workspace_root = ScanRoot::remote(workspace_container, origin.clone(), None)
+        .with_mirrored_source_path("~/.config/Cursor/User/workspaceStorage/ws1");
+    let global_root = ScanRoot::remote(global_container, origin, None)
+        .with_mirrored_source_path("~/.config/Cursor/User/globalStorage");
+    let ctx = ScanContext::with_roots(
+        tmp.path().join("state"),
+        vec![workspace_root, global_root],
+        None,
+    )
+    .without_local_default_stores();
+
+    let convs = CursorConnector::new().scan(&ctx).unwrap();
+    assert_eq!(
+        convs.len(),
+        1,
+        "separate mirrors of globalStorage/workspaceStorage in one remote profile remain one namespace"
+    );
+    assert_eq!(convs[0].external_id.as_deref(), Some(sid));
+}

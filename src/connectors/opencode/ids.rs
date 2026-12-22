@@ -29,19 +29,39 @@ fn is_windows_device_name(id: &str) -> bool {
 
 pub(super) fn validate_storage_id_component(id: &str, kind: &str) -> Result<(), String> {
     if id.is_empty() {
-        return Err(invalid(kind, id, "empty identifiers are not valid file components"));
+        return Err(invalid(
+            kind,
+            id,
+            "empty identifiers are not valid file components",
+        ));
     }
     if id.trim().is_empty() {
-        return Err(invalid(kind, id, "whitespace-only identifiers are not valid"));
+        return Err(invalid(
+            kind,
+            id,
+            "whitespace-only identifiers are not valid",
+        ));
     }
     if id == "." || id == ".." {
-        return Err(invalid(kind, id, "dot segments may escape the storage root"));
+        return Err(invalid(
+            kind,
+            id,
+            "dot segments may escape the storage root",
+        ));
     }
     if id.contains('\0') {
-        return Err(invalid(kind, id, "NUL is not valid in a filesystem component"));
+        return Err(invalid(
+            kind,
+            id,
+            "NUL is not valid in a filesystem component",
+        ));
     }
     if id.contains(['/', '\\']) {
-        return Err(invalid(kind, id, "path separators are not valid in an identifier"));
+        return Err(invalid(
+            kind,
+            id,
+            "path separators are not valid in an identifier",
+        ));
     }
     if id.contains(':') {
         return Err(invalid(
@@ -137,13 +157,7 @@ mod tests {
                 "{id:?} must be rejected"
             );
         }
-        for id in [
-            "ses_01HQ",
-            "msg-001",
-            "prt.alpha",
-            "unicode-✓",
-            ".json",
-        ] {
+        for id in ["ses_01HQ", "msg-001", "prt.alpha", "unicode-✓", ".json"] {
             assert!(
                 validate_storage_id_component(id, "message").is_ok(),
                 "{id:?} must be accepted"

@@ -242,47 +242,49 @@ fn sqlite_extract_empty_db() {
 
 #[test]
 fn sqlite_extract_keeps_one_snapshot_across_session_and_message_queries() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use crate::connectors::sqlite_sync::{OpenFlags, open_with_flags};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let dir = TempDir::new().unwrap();
     let db_path = create_test_sqlite_db(dir.path());
     let writer = open_test_connection(&db_path);
     writer.execute("PRAGMA journal_mode = WAL;").unwrap();
-    writer.execute_batch(
-        "INSERT INTO session (id, title) VALUES ('s', 'before');
+    writer
+        .execute_batch(
+            "INSERT INTO session (id, title) VALUES ('s', 'before');
          INSERT INTO message (id, session_id, data) VALUES ('m', 's', '{\"role\":\"user\"}');
          INSERT INTO part (id, message_id, session_id, data)
              VALUES ('p', 'm', 's', '{\"type\":\"text\",\"text\":\"before\"}');",
-    ).unwrap();
+        )
+        .unwrap();
     // Exercise the same extraction transaction on a live read connection.
     // The production R29 opener may intentionally choose a private snapshot
     // when a writer is in this process, which would mask this regression.
-    let reader = open_with_flags(
-        db_path.to_str().unwrap(), OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ).unwrap();
+    let reader =
+        open_with_flags(db_path.to_str().unwrap(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let changed = AtomicBool::new(false);
     let tick = || {
         if !changed.swap(true, Ordering::SeqCst) {
             let other = open_test_connection(&db_path);
-            other.execute_batch(
-                "BEGIN;
+            other
+                .execute_batch(
+                    "BEGIN;
                  UPDATE session SET title = 'after' WHERE id = 's';
                  UPDATE part SET data = '{\"type\":\"text\",\"text\":\"after\"}' WHERE id = 'p';
                  COMMIT;",
-            ).unwrap();
+                )
+                .unwrap();
         }
     };
-    let first = OpenCodeConnector::extract_from_sqlite_connection(
-        &reader, &db_path, None, Some(&tick),
-    ).unwrap();
+    let first =
+        OpenCodeConnector::extract_from_sqlite_connection(&reader, &db_path, None, Some(&tick))
+            .unwrap();
     assert!(changed.load(Ordering::SeqCst));
     assert_eq!(first[0].title.as_deref(), Some("before"));
     assert_eq!(first[0].messages[0].content, "before");
     // Extraction must also promptly release the transaction for the next scan.
-    let second = OpenCodeConnector::extract_from_sqlite_connection(
-        &reader, &db_path, None, None,
-    ).unwrap();
+    let second =
+        OpenCodeConnector::extract_from_sqlite_connection(&reader, &db_path, None, None).unwrap();
     assert_eq!(second[0].title.as_deref(), Some("after"));
     assert_eq!(second[0].messages[0].content, "after");
 }
@@ -844,7 +846,10 @@ fn scan_finds_sqlite_db_via_data_dir_even_with_explicit_scan_roots() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{stderr}"
+    );
 }
 
 #[test]
@@ -965,7 +970,10 @@ fn scan_accepts_data_dir_as_direct_db_file() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{stderr}"
+    );
 }
 
 /// Regression: a nonexistent `.db` path passed as `ctx.data_dir`
@@ -1262,7 +1270,11 @@ fn hermetic_context_ignores_ambient_data_dir_outside_scan_roots() {
     fs::create_dir_all(&unrelated).unwrap();
     let connector = OpenCodeConnector::new();
 
-    for data_dir in [ambient_data.clone(), ambient_db.clone(), ambient_storage.clone()] {
+    for data_dir in [
+        ambient_data.clone(),
+        ambient_db.clone(),
+        ambient_storage.clone(),
+    ] {
         let outside_ctx = ScanContext::with_roots(
             data_dir.clone(),
             vec![ScanRoot::local(unrelated.clone())],
@@ -1270,7 +1282,10 @@ fn hermetic_context_ignores_ambient_data_dir_outside_scan_roots() {
         )
         .without_local_default_stores();
         assert!(
-            connector.discover_source_files(&outside_ctx).unwrap().is_empty(),
+            connector
+                .discover_source_files(&outside_ctx)
+                .unwrap()
+                .is_empty(),
             "hermetic discovery leaked ambient data_dir {}",
             data_dir.display()
         );
@@ -1283,7 +1298,10 @@ fn hermetic_context_ignores_ambient_data_dir_outside_scan_roots() {
         let default_denied =
             ScanContext::local_default(data_dir.clone(), None).without_local_default_stores();
         assert!(
-            connector.discover_source_files(&default_denied).unwrap().is_empty(),
+            connector
+                .discover_source_files(&default_denied)
+                .unwrap()
+                .is_empty(),
             "hermetic default-detection discovery leaked data_dir {}",
             data_dir.display()
         );
@@ -1294,13 +1312,15 @@ fn hermetic_context_ignores_ambient_data_dir_outside_scan_roots() {
         );
 
         // When data_dir itself is inside scan_roots, hermetic scan still reads it.
-        let inside_ctx = ScanContext::with_roots(
-            data_dir,
-            vec![ScanRoot::local(ambient_data.clone())],
-            None,
-        )
-        .without_local_default_stores();
-        assert!(!connector.discover_source_files(&inside_ctx).unwrap().is_empty());
+        let inside_ctx =
+            ScanContext::with_roots(data_dir, vec![ScanRoot::local(ambient_data.clone())], None)
+                .without_local_default_stores();
+        assert!(
+            !connector
+                .discover_source_files(&inside_ctx)
+                .unwrap()
+                .is_empty()
+        );
         assert!(!connector.scan(&inside_ctx).unwrap().is_empty());
     }
 }

@@ -412,7 +412,10 @@ mod core_tests {
                 anyhow::Error::new(io::Error::other("later failure")),
             );
             let err = failures.finish().unwrap_err();
-            assert_eq!(err.downcast_ref::<io::Error>().map(io::Error::kind), Some(kind));
+            assert_eq!(
+                err.downcast_ref::<io::Error>().map(io::Error::kind),
+                Some(kind)
+            );
             assert_eq!(
                 err.chain()
                     .find_map(|cause| cause.downcast_ref::<io::Error>())
@@ -450,7 +453,11 @@ mod core_tests {
         let mut failures = ScanFailures::sources("WalkTest");
         let missing = Path::new("/nonexistent-path-for-checked-scan-test");
         for item in walkdir::WalkDir::new(missing) {
-            assert!(failures.walk_dir_entry_or_record_failure(item, missing).is_none());
+            assert!(
+                failures
+                    .walk_dir_entry_or_record_failure(item, missing)
+                    .is_none()
+            );
         }
         let err = failures.finish().unwrap_err();
         assert_eq!(

@@ -231,8 +231,7 @@ pub(super) fn session_has_updates(
     for message_id in message_ids {
         let part_dir = part_root.join(&message_id);
         for entry in crate::connectors::checked_scan::read_dir_optional_entries_or_record_failure(
-            failures,
-            &part_dir,
+            failures, &part_dir,
         ) {
             let path = entry.path();
             if !path.is_file() {
@@ -327,7 +326,8 @@ pub(super) fn load_messages_with_exclusions(
             Ok(m) => m,
             Err(_) => continue,
         };
-        if let Err(reason) = ids::validate_json_id_against_file(&msg_info.id, &msg_file, "message") {
+        if let Err(reason) = ids::validate_json_id_against_file(&msg_info.id, &msg_file, "message")
+        {
             failures.record(&msg_file, anyhow::anyhow!(reason));
             continue;
         }

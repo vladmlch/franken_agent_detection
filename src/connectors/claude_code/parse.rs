@@ -491,5 +491,10 @@ fn has_nonzero_message_usage(value: &Value) -> bool {
         "cache_creation_tokens",
     ]
     .into_iter()
-    .any(|key| usage.get(key).and_then(Value::as_i64).is_some_and(|count| count > 0))
+    .any(|key| {
+        usage
+            .get(key)
+            .and_then(Value::as_i64)
+            .is_some_and(|count| count > 0)
+    })
 }

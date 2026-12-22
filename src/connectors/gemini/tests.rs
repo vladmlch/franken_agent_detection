@@ -1073,7 +1073,10 @@ fn truncated_json_file_handled() {
     let ctx = ScanContext::local_default(dir.path().to_path_buf(), None);
     let result = connector.scan(&ctx);
 
-    assert!(result.is_err(), "truncated JSON must keep the watermark retryable");
+    assert!(
+        result.is_err(),
+        "truncated JSON must keep the watermark retryable"
+    );
 }
 
 #[test]
@@ -1100,10 +1103,12 @@ fn invalid_utf8_file_fails_after_healthy_sources_are_emitted() {
     let connector = GeminiConnector::new();
     let ctx = ScanContext::local_default(dir.path().to_path_buf(), None);
     let mut convs = Vec::new();
-    let error = connector.scan_with_callback(&ctx, &mut |conv| {
-        convs.push(conv);
-        Ok(())
-    }).unwrap_err();
+    let error = connector
+        .scan_with_callback(&ctx, &mut |conv| {
+            convs.push(conv);
+            Ok(())
+        })
+        .unwrap_err();
     assert!(error.to_string().contains("session-badutf8.json"));
     // The valid session should still be parsed
     assert_eq!(convs.len(), 1);
@@ -1535,4 +1540,51 @@ fn json_stream_handles_bom_whitespace_array_dispatch_and_truncated_mid_array() {
     assert_eq!(emitted[0].external_id.as_deref(), Some("bom-s1"));
     assert_eq!(completed.len(), 1);
     assert!(completed[0].ends_with("session-bom.json"));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_and_overlapping_roots_scan_and_discover_each_file_once() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let real_root = tmp.path().join("real-gemini");
+    let chats_dir = real_root.join("hash").join("chats");
+    fs::create_dir_all(&chats_dir).unwrap();
+    let session = r#"{
+        "sessionId": "canonical-session",
+        "messages": [
+            {"type": "user", "content": "deduplicate canonical Gemini identity"}
+        ]
+    }"#;
+    fs::write(chats_dir.join("session-1.json"), session).unwrap();
+    let linked_root = tmp.path().join("linked-gemini");
+    symlink(&real_root, &linked_root).unwrap();
+
+    let roots = vec![
+        crate::connectors::scan::ScanRoot::local(real_root.clone()),
+        crate::connectors::scan::ScanRoot::local(linked_root.clone()),
+        crate::connectors::scan::ScanRoot::local(tmp.path().join("./real-gemini")),
+        // A containing root is a different directory identity, so root-level
+        // dedupe alone cannot help: the scan-wide canonical file set must.
+        crate::connectors::scan::ScanRoot::local(tmp.path().to_path_buf()),
+    ];
+    let ctx = ScanContext::with_roots(tmp.path().join("state"), roots, None);
+    let connector = GeminiConnector::new();
+
+    let conversations = connector.scan(&ctx).unwrap();
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(
+        conversations[0].external_id.as_deref(),
+        Some("canonical-session")
+    );
+    let discovered = connector.discover_source_files(&ctx).unwrap();
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(
+        discovered[0]
+            .source_path
+            .file_name()
+            .and_then(|n| n.to_str()),
+        Some("session-1.json")
+    );
 }

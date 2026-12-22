@@ -192,7 +192,10 @@ impl QwenConnector {
         }
 
         for entry in super::checked_scan::checked_walk(
-            root, usize::MAX, |path| path_is_excluded(path, excluded_paths), failures,
+            root,
+            usize::MAX,
+            |path| path_is_excluded(path, excluded_paths),
+            failures,
         ) {
             if !entry.file_type().is_file() {
                 continue;
@@ -259,7 +262,10 @@ impl QwenConnector {
                 continue;
             }
             for session_path in Self::session_files(
-                &root.path, source_root.include_legacy, &excluded_paths, &mut failures,
+                &root.path,
+                source_root.include_legacy,
+                &excluded_paths,
+                &mut failures,
             ) {
                 if path_is_excluded(&session_path, &excluded_paths) {
                     continue;
@@ -355,7 +361,10 @@ impl Connector for QwenConnector {
             }
 
             for session_path in Self::session_files(
-                &root.path, source_root.include_legacy, &excluded_paths, &mut failures,
+                &root.path,
+                source_root.include_legacy,
+                &excluded_paths,
+                &mut failures,
             ) {
                 if path_is_excluded(&session_path, &excluded_paths) {
                     continue;
@@ -523,6 +532,16 @@ impl QwenHistory {
     }
 }
 
+/// Merge one duplicate-UUID late fragment without moving the active leaf.
+/// A duplicate is another fragment of an already registered turn, never a new
+/// branch position: genuine rewinds and branch switches arrive as new records
+/// with their own UUIDs. Conflicting duplicate parents are corruption rather
+/// than reparenting evidence, so fragment merging keeps the first parent link.
+fn merge_duplicate_qwen_record(history: &mut QwenHistory, uuid: &str, record: Value) {
+    let base = history.records.get_mut(uuid).expect("checked duplicate");
+    merge_qwen_fragments(base, record);
+}
+
 fn read_qwen_jsonl(reader: impl BufRead, subagent_path: Option<&Path>) -> Result<QwenHistory> {
     let mut history = QwenHistory::default();
     for line in JsonlLines::new(reader) {
@@ -613,10 +632,10 @@ fn read_qwen_jsonl(reader: impl BufRead, subagent_path: Option<&Path>) -> Result
             .as_str()
             .expect("validated message UUID")
             .to_string();
-        history.leaf = Some(uuid.clone());
-        if let Some(base) = history.records.get_mut(&uuid) {
-            merge_qwen_fragments(base, record);
+        if history.records.contains_key(&uuid) {
+            merge_duplicate_qwen_record(&mut history, &uuid, record);
         } else {
+            history.leaf = Some(uuid.clone());
             history.records.insert(uuid, record);
         }
     }
@@ -1603,14 +1622,18 @@ mod tests {
 
         let connector = QwenConnector::new();
         let ctx = ScanContext::local_default(storage, None);
-        fs::write(chats_dir.join("session-good.json"),
+        fs::write(
+            chats_dir.join("session-good.json"),
             r#"{"sessionId":"good","messages":[{"type":"user","content":"Healthy"}]}"#,
-        ).unwrap();
+        )
+        .unwrap();
         let mut conversations = Vec::new();
-        let error = connector.scan_with_callback(&ctx, &mut |conv| {
-            conversations.push(conv);
-            Ok(())
-        }).unwrap_err();
+        let error = connector
+            .scan_with_callback(&ctx, &mut |conv| {
+                conversations.push(conv);
+                Ok(())
+            })
+            .unwrap_err();
         assert!(error.to_string().contains("session-1731107950138-bad.json"));
         assert_eq!(conversations.len(), 1);
         assert_eq!(conversations[0].messages[0].content, "Healthy");

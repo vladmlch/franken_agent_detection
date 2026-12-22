@@ -29,6 +29,13 @@ mod bubble_type {
 /// Keys are bubble IDs for O(1) lookup within a composer.
 type BubbleDataMap = HashMap<String, Value>;
 
+fn nonblank_bubble_string(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+}
+
 /// One key-prefix range of `cursorDiskKV` (`?1` inclusive, `?2` exclusive).
 /// It must stay a bare key range: a residual predicate (such as
 /// `value IS NOT NULL`) can push a planner off the key-range seek, and a
@@ -612,19 +619,22 @@ impl CursorConnector {
     pub(super) fn parse_bubble(bubble: &Value, idx: usize) -> Option<NormalizedMessage> {
         let invocations = Self::extract_bubble_invocations(bubble);
 
-        // Extract content - try all known field names in priority order
-        let raw_content = bubble
-            .get("text")
-            .and_then(|v| v.as_str())
-            .or_else(|| bubble.get("rawText").and_then(|v| v.as_str()))
-            .or_else(|| bubble.get("content").and_then(|v| v.as_str()))
-            .or_else(|| bubble.get("message").and_then(|v| v.as_str()))
-            .map(str::to_string)
+        // Extract content - try all known field names in priority order. A
+        // present-but-blank field is not a successful extraction: otherwise
+        // `"text": ""` short-circuits `.or_else()` and hides populated
+        // rawText/content/message fallbacks, after which the blank check below
+        // drops the whole bubble. Preserve non-blank whitespace exactly as
+        // stored; only use trim-ness as the presence test.
+        let raw_content = nonblank_bubble_string(bubble.get("text"))
+            .or_else(|| nonblank_bubble_string(bubble.get("rawText")))
+            .or_else(|| nonblank_bubble_string(bubble.get("content")))
+            .or_else(|| nonblank_bubble_string(bubble.get("message")))
             .or_else(|| {
                 bubble
                     .get("content")
                     .filter(|v| v.is_array())
                     .map(flatten_content)
+                    .filter(|s| !s.trim().is_empty())
             })
             .unwrap_or_default();
 

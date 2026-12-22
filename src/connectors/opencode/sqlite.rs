@@ -164,23 +164,41 @@ impl OpenCodeConnector {
 
         for (session_index, session) in sessions.into_iter().enumerate() {
             opencode_scan_tick(progress_tick, session_index);
-            if !seen_ids.insert(session.id.clone()) {
+            if seen_ids.contains(&session.id) {
                 continue;
             }
 
             // A session with a 2.x transcript is read from it; the 1.x rows a
             // migration left behind for the same id are not indexed twice.
-            let v1_messages = messages_by_session.remove(&session.id).unwrap_or_default();
-            let (messages, schema) = match v2_messages_by_session.remove(&session.id) {
-                Some(v2_messages) if !v2_messages.is_empty() => (v2_messages, "v2"),
-                _ => (v1_messages, "v1"),
+            // Inspect by reference first. Removing here would let a stale or
+            // empty migrated duplicate consume the shared transcript before a
+            // later valid row with the same id can validate it.
+            let use_v2 = v2_messages_by_session
+                .get(&session.id)
+                .is_some_and(|messages| !messages.is_empty());
+            let (messages_empty, msg_started_at, msg_ended_at, first_line) = {
+                let messages = if use_v2 {
+                    v2_messages_by_session.get(&session.id)
+                } else {
+                    messages_by_session.get(&session.id)
+                };
+                (
+                    messages.is_none_or(Vec::is_empty),
+                    messages
+                        .and_then(|messages| messages.iter().filter_map(|m| m.created_at).min()),
+                    messages
+                        .and_then(|messages| messages.iter().filter_map(|m| m.created_at).max()),
+                    messages.and_then(|messages| {
+                        messages
+                            .first()
+                            .and_then(|m| m.content.lines().next())
+                            .map(|s| s.chars().take(100).collect::<String>())
+                    }),
+                )
             };
-            if messages.is_empty() {
+            if messages_empty {
                 continue;
             }
-
-            let msg_started_at = messages.iter().filter_map(|m| m.created_at).min();
-            let msg_ended_at = messages.iter().filter_map(|m| m.created_at).max();
 
             let session_created_ms = session
                 .time_created_raw
@@ -208,12 +226,27 @@ impl OpenCodeConnector {
             }
 
             let workspace = session.directory.map(PathBuf::from);
-            let title = session.title.or_else(|| {
-                messages
-                    .first()
-                    .and_then(|m| m.content.lines().next())
-                    .map(|s| s.chars().take(100).collect())
-            });
+            let title = session.title.or(first_line);
+
+            // Mark the ID only at the emission boundary: a migrated or
+            // duplicated row whose selected transcript is empty or stale must
+            // not shadow a later valid row with the same session id.
+            if !seen_ids.insert(session.id.clone()) {
+                continue;
+            }
+            let (messages, schema) = if use_v2 {
+                (
+                    v2_messages_by_session
+                        .remove(&session.id)
+                        .unwrap_or_default(),
+                    "v2",
+                )
+            } else {
+                (
+                    messages_by_session.remove(&session.id).unwrap_or_default(),
+                    "v1",
+                )
+            };
 
             convs.push(NormalizedConversation {
                 agent_slug: "opencode".into(),

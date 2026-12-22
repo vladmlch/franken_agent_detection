@@ -356,9 +356,7 @@ fn create_snapshot_dir(dir: &Path) -> std::io::Result<()> {
     {
         use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
         std::fs::DirBuilder::new().mode(0o700).create(dir)?;
-        if let Err(error) =
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        {
+        if let Err(error) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
             let _ = std::fs::remove_dir_all(dir);
             return Err(error);
         }

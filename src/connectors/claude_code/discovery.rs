@@ -101,7 +101,11 @@ impl super::ClaudeCodeConnector {
 
     #[cfg(test)]
     pub(super) fn session_files(scan_target: &Path) -> Vec<PathBuf> {
-        Self::session_files_checked(scan_target, &[], &mut crate::connectors::checked_scan::ScanFailures::sources("Claude Code"))
+        Self::session_files_checked(
+            scan_target,
+            &[],
+            &mut crate::connectors::checked_scan::ScanFailures::sources("Claude Code"),
+        )
     }
 
     pub(super) fn session_files_checked(
@@ -111,7 +115,10 @@ impl super::ClaudeCodeConnector {
     ) -> Vec<PathBuf> {
         let mut files = Vec::new();
         for entry in crate::connectors::checked_scan::checked_walk(
-            scan_target, usize::MAX, |path| path_is_excluded(path, excluded_paths), failures,
+            scan_target,
+            usize::MAX,
+            |path| path_is_excluded(path, excluded_paths),
+            failures,
         ) {
             if !entry.file_type().is_file() {
                 continue;
@@ -254,10 +261,7 @@ impl super::ClaudeCodeConnector {
     }
 
     pub(super) fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
-        Self::discover_sources_with_exclusions(
-            ctx,
-            &excluded_scan_paths_from_env()?,
-        )
+        Self::discover_sources_with_exclusions(ctx, &excluded_scan_paths_from_env()?)
     }
 
     pub(super) fn discover_sources_with_exclusions(
@@ -265,7 +269,8 @@ impl super::ClaudeCodeConnector {
         excluded_paths: &[PathBuf],
     ) -> Result<Vec<DiscoveredSourceFile>> {
         let mut out = Vec::new();
-        let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Claude Code discovery");
+        let mut failures =
+            crate::connectors::checked_scan::ScanFailures::sources("Claude Code discovery");
         for root in Self::source_roots(ctx) {
             let scan_target = root.path.clone();
             if !scan_target.exists() {

@@ -17,9 +17,9 @@ pub(super) fn workspace_db_files_checked(
     if direct.is_file() {
         files.push(direct);
     }
-    for entry in crate::connectors::checked_scan::read_dir_optional_entries_or_record_failure(
-        failures, base,
-    ) {
+    for entry in
+        crate::connectors::checked_scan::read_dir_optional_entries_or_record_failure(failures, base)
+    {
         let file = entry.path().join("state.vscdb");
         if file.is_file() {
             files.push(file);
@@ -32,8 +32,7 @@ pub(super) fn workspace_db_files_checked(
 
 #[cfg(test)]
 pub(super) fn workspace_db_files(base: &Path) -> Vec<PathBuf> {
-    let mut failures =
-        crate::connectors::checked_scan::ScanFailures::sources("Cursor test");
+    let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Cursor test");
     let files = workspace_db_files_checked(base, &mut failures);
     failures.finish().unwrap();
     files
@@ -94,8 +93,7 @@ pub(super) fn mirrored_db_files_checked(
 
 #[cfg(test)]
 pub(super) fn mirrored_db_files(root: &ScanRoot) -> Option<Vec<PathBuf>> {
-    let mut failures =
-        crate::connectors::checked_scan::ScanFailures::sources("Cursor test");
+    let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Cursor test");
     let files = mirrored_db_files_checked(root, &mut failures);
     failures.finish().unwrap();
     files

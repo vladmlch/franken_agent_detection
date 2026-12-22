@@ -59,7 +59,10 @@ mod tests {
     #[test]
     fn binary_read_preserves_non_utf8_and_enforces_the_same_budget() {
         let bytes = [0xff, 0x00, 0x80];
-        assert_eq!(read_limited_bytes(&bytes[..], 3).unwrap(), Some(bytes.to_vec()));
+        assert_eq!(
+            read_limited_bytes(&bytes[..], 3).unwrap(),
+            Some(bytes.to_vec())
+        );
         assert!(read_limited_bytes(&bytes[..], 2).unwrap().is_none());
         let mut source = Endless::default();
         assert!(read_limited_bytes(&mut source, 64).unwrap().is_none());

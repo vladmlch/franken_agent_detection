@@ -172,7 +172,10 @@ impl CodexConnector {
     pub(super) fn rollout_files(root: &Path) -> Vec<PathBuf> {
         Self::rollout_files_checked(
             root,
-            &CodexScanExclusions { physical_paths: Vec::new(), jsonl_files: HashSet::new() },
+            &CodexScanExclusions {
+                physical_paths: Vec::new(),
+                jsonl_files: HashSet::new(),
+            },
             &mut crate::connectors::checked_scan::ScanFailures::sources("Codex"),
         )
     }
@@ -196,9 +199,7 @@ impl CodexConnector {
             // deferred failures.
             let excluded = match &item {
                 Ok(entry) => exclusions.excludes(entry.path()),
-                Err(error) => error
-                    .path()
-                    .is_some_and(|path| exclusions.excludes(path)),
+                Err(error) => error.path().is_some_and(|path| exclusions.excludes(path)),
             };
             let entry = if excluded {
                 match item {
@@ -206,8 +207,7 @@ impl CodexConnector {
                     Err(_) => continue,
                 }
             } else {
-                let Some(entry) = failures.walk_dir_entry_or_record_failure(item, &sessions)
-                else {
+                let Some(entry) = failures.walk_dir_entry_or_record_failure(item, &sessions) else {
                     continue;
                 };
                 entry
@@ -266,7 +266,9 @@ impl CodexConnector {
             let siblings = thread.as_ref().map(|name| {
                 walked
                     .entry(sessions_dir.clone())
-                    .or_insert_with(|| Self::rollout_files_checked(&sessions_dir, exclusions, failures))
+                    .or_insert_with(|| {
+                        Self::rollout_files_checked(&sessions_dir, exclusions, failures)
+                    })
                     .iter()
                     .filter(|path| {
                         segments::SegmentName::of(path)
@@ -276,9 +278,10 @@ impl CodexConnector {
                     .collect::<Vec<_>>()
             });
             let mut files = siblings.unwrap_or_else(|| {
-                explicit_file
-                    .clone()
-                    .map_or_else(|| Self::rollout_files_checked(&home, exclusions, failures), |path| vec![path])
+                explicit_file.clone().map_or_else(
+                    || Self::rollout_files_checked(&home, exclusions, failures),
+                    |path| vec![path],
+                )
             });
             if thread.is_some() {
                 // The walk drops a compressed file whose plain twin exists.
@@ -399,10 +402,15 @@ impl CodexConnector {
 
     pub(super) fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = CodexScanExclusions::from_env()?;
-        let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Codex discovery");
+        let mut failures =
+            crate::connectors::checked_scan::ScanFailures::sources("Codex discovery");
         let mut out = Vec::new();
 
-        for thread in segments::group(Self::rollout_candidates(ctx, &excluded_paths, &mut failures)) {
+        for thread in segments::group(Self::rollout_candidates(
+            ctx,
+            &excluded_paths,
+            &mut failures,
+        )) {
             // A thread is reconstructed from every segment, so one excluded
             // segment withdraws the whole thread instead of a fragment.
             if thread
@@ -499,7 +507,11 @@ pub(super) fn scan_codex_with_hooks(
     let excluded_paths = CodexScanExclusions::from_env()?;
     let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Codex");
 
-    for thread in segments::group(CodexConnector::rollout_candidates(ctx, &excluded_paths, &mut failures)) {
+    for thread in segments::group(CodexConnector::rollout_candidates(
+        ctx,
+        &excluded_paths,
+        &mut failures,
+    )) {
         // Excluded sources must not reach pre-parse hooks or completions, and
         // one excluded segment withdraws the whole thread: a fragment would
         // replace the complete conversation under the same identity.

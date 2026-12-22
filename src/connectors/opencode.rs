@@ -58,7 +58,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-use super::scan::{DiscoveredSourceFile, ScanContext};
+use super::scan::{DiscoveredSourceFile, ScanContext, ScanRoot};
 use super::utils::{dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded};
 use super::{Connector, franken_detection_for_connector};
 use crate::types::{DetectionResult, NormalizedConversation};
@@ -67,6 +67,31 @@ use parts::{
     load_messages_with_exclusions, normalize_opencode_timestamp, parse_session_file,
     session_has_updates,
 };
+
+/// Identity of one independent OpenCode store/profile for cross-file
+/// deduplication. Remote transport identity is the source path requested by
+/// the host, not the opaque local mirror container; local explicit roots use
+/// their configured root. Two unrelated origins therefore never shadow one
+/// another even when OpenCode reused a session id.
+fn opencode_scan_root_scope(scan_root: &ScanRoot) -> String {
+    let root_identity = scan_root
+        .mirrored_source_path
+        .clone()
+        .unwrap_or_else(|| scan_root.path.display().to_string());
+    format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        scan_root.origin.source_id,
+        scan_root.origin.kind.as_str(),
+        scan_root.origin.host.as_deref().unwrap_or(""),
+        root_identity
+    )
+}
+
+fn opencode_data_dir_scope(data_dir: &std::path::Path) -> String {
+    format!("local-data-dir\u{1f}{}", data_dir.display())
+}
+
+const OPENCODE_LOCAL_DEFAULT_SCOPE: &str = "local-default-opencode-stores";
 
 pub struct OpenCodeConnector;
 
@@ -124,13 +149,23 @@ impl Connector for OpenCodeConnector {
         // user-supplied .db path that doesn't exist yet would silently
         // fall through to the "join opencode.db" branch and produce a
         // nonsense `/path/to/file.db/opencode.db` candidate.
-        let mut db_candidates: Vec<PathBuf> = Vec::new();
+        let mut db_candidates: Vec<(PathBuf, String)> = Vec::new();
         let allow_local_data_dir = Self::allow_local_data_dir(ctx);
+        let data_dir_scope = ctx
+            .scan_roots
+            .iter()
+            .find(|root| {
+                !ctx.data_dir.as_os_str().is_empty()
+                    && (ctx.data_dir.starts_with(&root.path)
+                        || root.path.starts_with(&ctx.data_dir))
+            })
+            .map(opencode_scan_root_scope)
+            .unwrap_or_else(|| opencode_data_dir_scope(&ctx.data_dir));
         if allow_local_data_dir {
             if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
-                db_candidates.push(ctx.data_dir.clone());
+                db_candidates.push((ctx.data_dir.clone(), data_dir_scope.clone()));
             } else if !ctx.data_dir.as_os_str().is_empty() {
-                db_candidates.push(ctx.data_dir.join("opencode.db"));
+                db_candidates.push((ctx.data_dir.join("opencode.db"), data_dir_scope.clone()));
             }
         }
 
@@ -139,6 +174,7 @@ impl Connector for OpenCodeConnector {
                 if path_is_excluded(&scan_root.path, &excluded_paths) {
                     continue;
                 }
+                let root_scope = opencode_scan_root_scope(scan_root);
                 for store in [
                     &[".local", "share", "opencode"][..],
                     &[".config", "opencode"][..],
@@ -146,30 +182,38 @@ impl Connector for OpenCodeConnector {
                     &["AppData", "Roaming", "opencode"][..],
                 ] {
                     if let Some(mirrored) = scan_root.mirrored_store(store) {
-                        db_candidates.push(mirrored.join("opencode.db"));
+                        db_candidates.push((mirrored.join("opencode.db"), root_scope.clone()));
                     }
                 }
-                Self::append_explicit_db_candidates(&mut db_candidates, &scan_root.path);
+                let mut explicit = Vec::new();
+                Self::append_explicit_db_candidates(&mut explicit, &scan_root.path);
+                db_candidates.extend(explicit.into_iter().map(|path| (path, root_scope.clone())));
             }
         }
 
         if Self::allow_local_default_dbs(ctx) {
-            db_candidates.extend(Self::sqlite_db_candidates());
+            db_candidates.extend(
+                Self::sqlite_db_candidates()
+                    .into_iter()
+                    .map(|path| (path, OPENCODE_LOCAL_DEFAULT_SCOPE.to_string())),
+            );
         }
 
         // Deduplicate while preserving priority order.
         {
             let mut seen = HashSet::new();
-            db_candidates
-                .retain(|p| !path_is_excluded(p, &excluded_paths) && seen.insert(p.clone()));
+            db_candidates.retain(|(path, _scope)| {
+                !path_is_excluded(path, &excluded_paths) && seen.insert(path.clone())
+            });
         }
 
-        // Session ids seen across ALL db candidates: stale migrated copies
-        // (e.g. ~/.config/opencode/opencode.db left behind after a move to
-        // ~/.local/share) share session ids with the live store, and
-        // emitting both double-indexes every conversation. First-wins by
-        // candidate priority order (explicit/data_dir before defaults).
-        let mut seen_db_session_ids: HashSet<String> = HashSet::new();
+        // Session ids are seen across the db candidates of each independent
+        // store scope: stale migrated copies (e.g. ~/.config/opencode/opencode.db
+        // left behind after a move to ~/.local/share) share session ids with the
+        // live store, and emitting both double-indexes every conversation.
+        // First-wins by candidate priority order (explicit/data_dir before
+        // defaults); unrelated origins/profiles keep separate namespaces.
+        let mut seen_db_session_ids = HashSet::new();
         // Local fix (cass review 2026-11-07, F9): a store that cannot be
         // read fails the scan instead of hiding behind a warn (F5
         // semantics) — a BusyRecovery-class store is read through the
@@ -178,7 +222,7 @@ impl Connector for OpenCodeConnector {
         // store is "nothing to read" (the F9 empty-store rule).
         let mut failures = super::checked_scan::ScanFailures::new("OpenCode");
 
-        for db in db_candidates {
+        for (db, db_scope) in db_candidates {
             if !db.is_file() || path_is_excluded(&db, &excluded_paths) {
                 continue;
             }
@@ -196,11 +240,9 @@ impl Connector for OpenCodeConnector {
                     let fresh_count = sqlite_convs.len();
                     for mut conv in sqlite_convs {
                         ctx.apply_workspace_rewrite_for_path(&db, &mut conv);
-                        if conv
-                            .external_id
-                            .as_ref()
-                            .is_none_or(|id| seen_db_session_ids.insert(id.clone()))
-                        {
+                        if conv.external_id.as_ref().is_none_or(|id| {
+                            seen_db_session_ids.insert((db_scope.clone(), id.clone()))
+                        }) {
                             on_conversation(conv)?;
                         }
                     }
@@ -220,16 +262,16 @@ impl Connector for OpenCodeConnector {
         }
 
         // Collect seen IDs from SQLite results to avoid duplicates with JSON
-        let mut seen_ids: HashSet<String> = seen_db_session_ids;
+        let mut seen_ids = seen_db_session_ids;
 
         // --- Phase 2: Fall back to JSON file storage (pre-v1.2) ---
-        let mut storage_roots: Vec<PathBuf> = Vec::new();
+        let mut storage_roots: Vec<(PathBuf, String)> = Vec::new();
         if ctx.use_default_detection() {
             if ctx.allow_local_default_stores {
                 if ctx.data_dir.exists() && looks_like_opencode_storage(&ctx.data_dir) {
-                    storage_roots.push(ctx.data_dir.clone());
+                    storage_roots.push((ctx.data_dir.clone(), data_dir_scope));
                 } else if let Some(root) = Self::storage_root() {
-                    storage_roots.push(root);
+                    storage_roots.push((root, OPENCODE_LOCAL_DEFAULT_SCOPE.to_string()));
                 }
             }
         } else {
@@ -238,7 +280,7 @@ impl Connector for OpenCodeConnector {
                 && !path_is_excluded(&ctx.data_dir, &excluded_paths)
                 && looks_like_opencode_storage(&ctx.data_dir)
             {
-                storage_roots.push(ctx.data_dir.clone());
+                storage_roots.push((ctx.data_dir.clone(), data_dir_scope));
             }
             for scan_root in &ctx.scan_roots {
                 if path_is_excluded(&scan_root.path, &excluded_paths) {
@@ -256,30 +298,31 @@ impl Connector for OpenCodeConnector {
                     }
                 }
                 Self::append_explicit_storage_candidates(&mut candidates, &scan_root.path);
+                let root_scope = opencode_scan_root_scope(scan_root);
                 for candidate in candidates {
                     if candidate.exists()
                         && !path_is_excluded(&candidate, &excluded_paths)
                         && looks_like_opencode_storage(&candidate)
                     {
-                        storage_roots.push(candidate);
+                        storage_roots.push((candidate, root_scope.clone()));
                     }
                 }
             }
         }
 
-        storage_roots.retain(|root| !path_is_excluded(root, &excluded_paths));
+        storage_roots.retain(|(root, _scope)| !path_is_excluded(root, &excluded_paths));
         if storage_roots.is_empty() {
             // No JSONL phase left to run: the F9 sqlite failures still fail
             // the scan (a healthy run without failures stays Ok).
             return failures.finish();
         }
 
-        storage_roots.sort();
-        storage_roots.dedup();
+        storage_roots.sort_by(|a, b| a.0.cmp(&b.0));
+        storage_roots.dedup_by(|a, b| a.0 == b.0);
 
         let mut seen_session_files: HashSet<PathBuf> = HashSet::new();
 
-        for storage_root in storage_roots {
+        for (storage_root, storage_scope) in storage_roots {
             let session_dir = storage_root.join("session");
             let message_dir = storage_root.join("message");
             let part_dir = storage_root.join("part");
@@ -290,18 +333,21 @@ impl Connector for OpenCodeConnector {
 
             // Collect all session files
             let mut session_files: Vec<PathBuf> = super::checked_scan::checked_walk(
-                &session_dir, usize::MAX, |path| path_is_excluded(path, &excluded_paths), &mut failures,
+                &session_dir,
+                usize::MAX,
+                |path| path_is_excluded(path, &excluded_paths),
+                &mut failures,
             )
-                .filter(|e| e.file_type().is_file())
-                .filter(|e| !path_is_excluded(e.path(), &excluded_paths))
-                .filter(|e| {
-                    e.path()
-                        .extension()
-                        .map(|ext| ext == "json")
-                        .unwrap_or(false)
-                })
-                .map(|e| e.path().to_path_buf())
-                .collect();
+            .filter(|e| e.file_type().is_file())
+            .filter(|e| !path_is_excluded(e.path(), &excluded_paths))
+            .filter(|e| {
+                e.path()
+                    .extension()
+                    .map(|ext| ext == "json")
+                    .unwrap_or(false)
+            })
+            .map(|e| e.path().to_path_buf())
+            .collect();
             session_files.sort();
 
             for session_file in session_files {
@@ -338,8 +384,12 @@ impl Connector for OpenCodeConnector {
                     continue;
                 }
 
-                // Deduplicate by session ID
-                if !seen_ids.insert(session.id.clone()) {
+                // A duplicate in this store scope can be skipped before the
+                // expensive message decode, but the ID is only inserted after
+                // the session proves non-empty below — an empty stub must not
+                // shadow a valid copy.
+                let scoped_session_key = (storage_scope.clone(), session.id.clone());
+                if seen_ids.contains(&scoped_session_key) {
                     continue;
                 }
 
@@ -359,6 +409,9 @@ impl Connector for OpenCodeConnector {
                 };
 
                 if messages.is_empty() {
+                    continue;
+                }
+                if !seen_ids.insert(scoped_session_key) {
                     continue;
                 }
 

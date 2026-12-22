@@ -330,8 +330,7 @@ impl DevinConnector {
 
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
-        let mut traversal_failures =
-            super::checked_scan::ScanFailures::sources("Devin discovery");
+        let mut traversal_failures = super::checked_scan::ScanFailures::sources("Devin discovery");
         let candidates = Self::database_candidates(ctx, &mut traversal_failures);
         let sources: Vec<_> = candidates
             .into_iter()
@@ -379,9 +378,9 @@ impl DevinConnector {
 
     /// Dispatch a discovered SQLite store to either the CLI (`sessions.db`) or
     /// IDE (`acp-messages/<uuid>.db`) extractor.
-    fn extract_store(db_path: &Path, since_ts: Option<i64>) -> Result<Vec<NormalizedConversation>> {
+    fn extract_store(db_path: &Path, since_ts: Option<i64>) -> Result<DevinExtraction> {
         if db_path.file_name().and_then(|n| n.to_str()) == Some("sessions.db") {
-            return Self::extract_from_sqlite(db_path, since_ts);
+            return Self::extract_from_sqlite_report(db_path, since_ts);
         }
         if db_path
             .parent()
@@ -389,7 +388,8 @@ impl DevinConnector {
             .and_then(|n| n.to_str())
             == Some("acp-messages")
         {
-            return acp_store::extract_acp_store(db_path, since_ts);
+            return acp_store::extract_acp_store(db_path, since_ts)
+                .map(Self::extraction_without_chain_failures);
         }
         let conn = open_read_only_with_snapshot_fallback(db_path.to_string_lossy().as_ref())
             .with_context(|| format!("failed to open Devin db: {}", db_path.display()))?;
@@ -405,11 +405,12 @@ impl DevinConnector {
         drop(conn);
 
         if tables.iter().any(|t| t == "sessions") {
-            Self::extract_from_sqlite(db_path, since_ts)
+            Self::extract_from_sqlite_report(db_path, since_ts)
         } else if tables.iter().any(|t| t == "messages") {
             acp_store::extract_acp_store(db_path, since_ts)
+                .map(Self::extraction_without_chain_failures)
         } else {
-            Ok(Vec::new())
+            Ok(Self::extraction_without_chain_failures(Vec::new()))
         }
     }
 
@@ -417,27 +418,57 @@ impl DevinConnector {
     ///
     /// `since_ts` (epoch ms) skips sessions whose `last_activity_at` is
     /// older. Sessions without a live chain or without indexable messages
-    /// are skipped.
+    /// are skipped; a damaged chain is an explicit error rather than a
+    /// silently truncated session.
     pub fn extract_from_sqlite(
         db_path: &Path,
         since_ts: Option<i64>,
     ) -> Result<Vec<NormalizedConversation>> {
+        Self::extraction_into_result(Self::extract_from_sqlite_report(db_path, since_ts)?)
+    }
+
+    fn extract_from_sqlite_report(
+        db_path: &Path,
+        since_ts: Option<i64>,
+    ) -> Result<DevinExtraction> {
         let conn = open_read_only_with_snapshot_fallback(db_path.to_string_lossy().as_ref())
             .with_context(|| format!("failed to open Devin db: {}", db_path.display()))?;
         conn.execute("PRAGMA busy_timeout = 5000;")
             .context("failed to set busy_timeout on Devin db")?;
-        Self::extract_from_sqlite_connection(&conn, db_path, since_ts)
+        Self::extract_from_sqlite_connection_inner(&conn, db_path, since_ts, None)
+    }
+
+    const fn extraction_without_chain_failures(
+        conversations: Vec<NormalizedConversation>,
+    ) -> DevinExtraction {
+        DevinExtraction {
+            conversations,
+            chain_failures: Vec::new(),
+        }
     }
 
     /// Extract through one deferred read transaction so the session list,
     /// every main-chain batch, and every subagent-forest query observe the
     /// same committed SQLite snapshot.
+    #[cfg(test)]
     fn extract_from_sqlite_connection(
         conn: &Connection,
         db_path: &Path,
         since_ts: Option<i64>,
     ) -> Result<Vec<NormalizedConversation>> {
-        Self::extract_from_sqlite_connection_inner(conn, db_path, since_ts, None)
+        let extraction = Self::extract_from_sqlite_connection_inner(conn, db_path, since_ts, None)?;
+        Self::extraction_into_result(extraction)
+    }
+
+    fn extraction_into_result(extraction: DevinExtraction) -> Result<Vec<NormalizedConversation>> {
+        let DevinExtraction {
+            conversations,
+            mut chain_failures,
+        } = extraction;
+        if let Some(first) = chain_failures.pop() {
+            return Err(first.context("Devin store contains a damaged main chain"));
+        }
+        Ok(conversations)
     }
 
     fn extract_from_sqlite_connection_inner(
@@ -445,7 +476,7 @@ impl DevinConnector {
         db_path: &Path,
         since_ts: Option<i64>,
         after_sessions_query: Option<&dyn Fn()>,
-    ) -> Result<Vec<NormalizedConversation>> {
+    ) -> Result<DevinExtraction> {
         conn.read_transaction(|conn| {
             Self::extract_sqlite_snapshot(conn, db_path, since_ts, after_sessions_query)
         })
@@ -456,12 +487,13 @@ impl DevinConnector {
         db_path: &Path,
         since_ts: Option<i64>,
         after_sessions_query: Option<&dyn Fn()>,
-    ) -> Result<Vec<NormalizedConversation>> {
+    ) -> Result<DevinExtraction> {
         let sessions = Self::load_sessions(conn)?;
         if let Some(hook) = after_sessions_query {
             hook();
         }
         let mut conversations = Vec::with_capacity(sessions.len());
+        let mut chain_failures = Vec::new();
         let mut seen_ids = HashSet::new();
         for session in sessions {
             if session.id.is_empty() || !seen_ids.insert(session.id.clone()) {
@@ -469,15 +501,33 @@ impl DevinConnector {
             }
             let started_at = epoch_seconds_to_ms(session.created_at);
             let ended_at = epoch_seconds_to_ms(session.last_activity_at);
-            if let Some(since) = since_ts
-                && ended_at.or(started_at).unwrap_or(0) < since
-            {
-                continue;
+            let outer_latest = ended_at.or(started_at);
+            let incremental_threshold = since_ts.map(|since| since.saturating_sub(1000));
+            if let Some(threshold) = incremental_threshold {
+                // Session rows use whole-second epoch values while hosts carry
+                // millisecond watermarks. Keep one second of rounding slack,
+                // and never treat a NULL outer timestamp as epoch zero: an
+                // unknown timestamp must fall through to message inspection
+                // rather than disappear from every incremental scan.
+                if outer_latest.is_some_and(|timestamp| timestamp < threshold) {
+                    continue;
+                }
             }
             let Some(main_chain_id) = session.main_chain_id else {
                 continue;
             };
-            let chain = batched_chain::load_main_chain_batched(conn, &session.id, main_chain_id)?;
+            let chain =
+                match batched_chain::load_main_chain_batched(conn, &session.id, main_chain_id) {
+                    Ok(chain) => chain,
+                    Err(error) if error.downcast_ref::<DevinChainIntegrityError>().is_some() => {
+                        chain_failures.push(error.context(format!(
+                            "failed to reconstruct Devin main chain for session {}",
+                            session.id
+                        )));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
             let mut messages = Vec::new();
             for node in &chain.nodes {
                 if let Some(message) = message_from_chat_message(
@@ -508,7 +558,6 @@ impl DevinConnector {
                 .map(PathBuf::from);
             let message_started_at = messages.iter().filter_map(|m| m.created_at).min();
             let message_ended_at = messages.iter().filter_map(|m| m.created_at).max();
-
             conversations.push(NormalizedConversation {
                 agent_slug: "devin".into(),
                 external_id: Some(session.id.clone()),
@@ -540,7 +589,10 @@ impl DevinConnector {
                 )?;
             }
         }
-        Ok(conversations)
+        Ok(DevinExtraction {
+            conversations,
+            chain_failures,
+        })
     }
 
     fn has_subagent_marker_root(conn: &Connection, session_id: &str) -> Result<bool> {
@@ -714,7 +766,7 @@ impl DevinConnector {
             )
             .with_context(|| format!("failed to query Devin message_nodes for {session_id}"))?;
         let parents: HashMap<i64, Option<i64>> = edges.iter().copied().collect();
-        let order = walk_main_chain(&parents, tip);
+        let order = walk_main_chain(&parents, tip)?;
         let mut nodes = Vec::with_capacity(order.len());
         for node_id in &order {
             let node = conn
@@ -741,6 +793,26 @@ impl DevinConnector {
     }
 }
 
+/// Explicit main-chain integrity failure. A Devin chain is a parent-linked
+/// projection of a forest; reaching the end of the rows early is corruption,
+/// never an acceptable shorter conversation.
+#[cfg(feature = "devin")]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum DevinChainIntegrityError {
+    #[error("Devin main chain contains a cycle at node {node_id}")]
+    Cycle { node_id: i64 },
+    #[error("Devin main chain references missing parent/node row {node_id}")]
+    MissingParent { node_id: i64 },
+    #[error("Devin main chain exceeds the maximum supported depth of {max_depth} nodes")]
+    MaxDepthExceeded { max_depth: usize },
+}
+
+#[cfg(feature = "devin")]
+struct DevinExtraction {
+    conversations: Vec<NormalizedConversation>,
+    chain_failures: Vec<anyhow::Error>,
+}
+
 #[cfg(feature = "devin")]
 struct DevinSession {
     id: String,
@@ -765,26 +837,33 @@ struct DevinChain {
     off_chain_nodes: usize,
 }
 
-/// Root-to-tip node ids of the chain ending at `tip`. Stops at a missing
-/// parent, a node not in the session, a repeated node (cycle), or the depth
-/// bound — never spins.
+/// Root-to-tip node ids of the chain ending at `tip`. Corruption is an
+/// explicit typed error rather than a silently truncated partial chain.
 #[cfg(feature = "devin")]
-fn walk_main_chain(parents: &HashMap<i64, Option<i64>>, tip: i64) -> Vec<i64> {
+fn walk_main_chain(
+    parents: &HashMap<i64, Option<i64>>,
+    tip: i64,
+) -> std::result::Result<Vec<i64>, DevinChainIntegrityError> {
     let mut order = Vec::new();
     let mut visited = HashSet::new();
     let mut cursor = Some(tip);
     while let Some(node_id) = cursor {
-        if order.len() >= MAX_CHAIN_DEPTH || !visited.insert(node_id) {
-            break;
+        if order.len() >= MAX_CHAIN_DEPTH {
+            return Err(DevinChainIntegrityError::MaxDepthExceeded {
+                max_depth: MAX_CHAIN_DEPTH,
+            });
+        }
+        if !visited.insert(node_id) {
+            return Err(DevinChainIntegrityError::Cycle { node_id });
         }
         let Some(parent) = parents.get(&node_id) else {
-            break;
+            return Err(DevinChainIntegrityError::MissingParent { node_id });
         };
         order.push(node_id);
         cursor = *parent;
     }
     order.reverse();
-    order
+    Ok(order)
 }
 
 #[cfg(feature = "devin")]
@@ -1066,7 +1145,15 @@ impl Connector for DevinConnector {
                 sidecar.with_fs_metadata()
             });
             match Self::extract_store(&source.source_path, ctx.since_ts) {
-                Ok(found) => {
+                Ok(extraction) => {
+                    let DevinExtraction {
+                        conversations: found,
+                        chain_failures,
+                    } = extraction;
+                    let chain_integrity_failed = !chain_failures.is_empty();
+                    for error in &chain_failures {
+                        failures.record(&source.source_path, error);
+                    }
                     tracing::debug!(
                         "devin sqlite: found {} sessions in {}",
                         found.len(),
@@ -1082,7 +1169,11 @@ impl Connector for DevinConnector {
                         || wal_discovered
                             .as_ref()
                             .is_some_and(DiscoveredSourceFile::fs_metadata_changed);
-                    if conversations_emitted > 0 && !changed {
+                    // Fail closed: a damaged chain means this store was only
+                    // partially reconstructed even when sibling sessions in it
+                    // were healthy. Emit those siblings, but never certify the
+                    // store as complete for incremental reuse.
+                    if conversations_emitted > 0 && !changed && !chain_integrity_failed {
                         hooks.complete(&SourceCompletion {
                             source,
                             required_sidecars: wal_discovered.into_iter().collect(),

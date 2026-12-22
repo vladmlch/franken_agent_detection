@@ -322,7 +322,8 @@ impl OpenCodeConnector {
 
     pub(super) fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
-        let mut failures = crate::connectors::checked_scan::ScanFailures::sources("OpenCode discovery");
+        let mut failures =
+            crate::connectors::checked_scan::ScanFailures::sources("OpenCode discovery");
         let mut out = Vec::new();
         Self::discover_sqlite_sources(ctx, &excluded_paths, &mut out);
         Self::discover_legacy_storage_sources(ctx, &excluded_paths, &mut out, &mut failures);

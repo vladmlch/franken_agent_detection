@@ -34,6 +34,8 @@ use super::tests_support::{
     create_opencode_storage, remote_scan_context, write_message, write_part, write_session,
 };
 use crate::connectors::Connector;
+use crate::connectors::scan::{ScanContext, ScanRoot};
+use crate::types::Origin;
 
 // =====================================================
 // Constructor Tests
@@ -134,8 +136,7 @@ fn session_has_updates_detects_message_file_change() {
     let updated_message_file = message_dir.join("msg-2.json");
     fs::write(&updated_message_file, r#"{"id":"msg-2","role":"user"}"#).unwrap();
 
-    let mut failures =
-        crate::connectors::checked_scan::ScanFailures::sources("OpenCode test");
+    let mut failures = crate::connectors::checked_scan::ScanFailures::sources("OpenCode test");
     assert!(session_has_updates(
         &session_file,
         &storage.join("message"),
@@ -169,8 +170,7 @@ fn session_has_updates_detects_part_file_change() {
     fs::create_dir_all(&part_dir_for_message).unwrap();
     fs::write(part_dir_for_message.join("part-1.json"), r#"{"text":"hi"}"#).unwrap();
 
-    let mut failures =
-        crate::connectors::checked_scan::ScanFailures::sources("OpenCode test");
+    let mut failures = crate::connectors::checked_scan::ScanFailures::sources("OpenCode test");
     assert!(session_has_updates(
         &session_file,
         &storage.join("message"),
@@ -199,8 +199,7 @@ fn session_has_updates_records_dangling_message_entry() {
     )
     .unwrap();
 
-    let mut failures =
-        crate::connectors::checked_scan::ScanFailures::sources("OpenCode test");
+    let mut failures = crate::connectors::checked_scan::ScanFailures::sources("OpenCode test");
     assert!(!session_has_updates(
         &session_file,
         &storage.join("message"),
@@ -1574,4 +1573,100 @@ fn edge_session_without_time_field() {
     // Timestamps should be None
     assert!(convs[0].started_at.is_none());
     assert!(convs[0].ended_at.is_none());
+}
+
+fn write_json_text_session(storage: &Path, session_id: &str, project_id: &str, text: &str) {
+    let session = json!({
+        "id": session_id,
+        "title": format!("Session {text}"),
+        "directory": "/work/project",
+        "projectID": project_id,
+        "time": {"created": 1733000000, "updated": 1733000100}
+    });
+    write_session(storage, project_id, &session);
+    let message = json!({
+        "id": format!("msg-{project_id}"),
+        "role": "user",
+        "sessionID": session_id,
+        "time": {"created": 1733000000, "completed": 1733000001}
+    });
+    write_message(storage, session_id, &message);
+    let part = json!({
+        "id": format!("part-{project_id}"),
+        "messageID": format!("msg-{project_id}"),
+        "type": "text",
+        "text": text
+    });
+    write_part(storage, &format!("msg-{project_id}"), &part);
+}
+
+#[test]
+fn same_session_id_in_independent_remote_stores_does_not_shadow_either_store() {
+    let state = TempDir::new().unwrap();
+    let sid = "shared-cross-origin-session";
+    let mut roots = Vec::new();
+    let mut texts = Vec::new();
+
+    for (_name, host, text) in [
+        ("mirror-a", "host-a", "valid transcript on host A"),
+        ("mirror-b", "host-b", "valid transcript on host B"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let storage = create_opencode_storage(&dir);
+        write_json_text_session(&storage, sid, "proj-001", text);
+        texts.push((dir, text));
+        roots.push(ScanRoot::remote(
+            // The explicit root is the provider directory; the mirrored
+            // storage candidate below it shares this transport scope.
+            storage.parent().unwrap().to_path_buf(),
+            Origin::remote_with_host(host, host),
+            None,
+        ));
+    }
+
+    let ctx = ScanContext::with_roots(state.path().to_path_buf(), roots, None)
+        .without_local_default_stores();
+    let convs = OpenCodeConnector::new().scan(&ctx).unwrap();
+    assert_eq!(convs.len(), 2);
+    for (_, text) in &texts {
+        assert!(
+            convs.iter().any(|conversation| {
+                conversation
+                    .messages
+                    .iter()
+                    .any(|message| message.content.contains(text))
+            }),
+            "missing transcript containing {text}"
+        );
+    }
+}
+
+#[test]
+fn empty_json_stub_does_not_shadow_valid_session_with_same_id() {
+    let dir = TempDir::new().unwrap();
+    let storage = create_opencode_storage(&dir);
+    let sid = "shared-empty-then-valid";
+
+    // `proj-a` sorts before `proj-b`; before post-validation insertion this
+    // empty stub claimed the scan-wide ID and suppressed the real transcript.
+    let empty = json!({
+        "id": sid,
+        "title": "empty stub",
+        "directory": "/work/project",
+        "projectID": "proj-a",
+        "time": {"created": 1733000000, "updated": 1733000100}
+    });
+    write_session(&storage, "proj-a", &empty);
+    write_json_text_session(&storage, sid, "proj-b", "the valid later copy");
+
+    let ctx = remote_scan_context(Path::new(""), &dir.path().join("opencode"));
+    let convs = OpenCodeConnector::new().scan(&ctx).unwrap();
+    assert_eq!(convs.len(), 1);
+    assert_eq!(convs[0].external_id.as_deref(), Some(sid));
+    assert!(
+        convs[0]
+            .messages
+            .iter()
+            .any(|message| message.content.contains("the valid later copy"))
+    );
 }

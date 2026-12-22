@@ -340,6 +340,34 @@ pub(crate) fn dedupe_path_key(path: &std::path::Path) -> PathBuf {
     }
 }
 
+/// Canonical filesystem identity used when aliases must not duplicate a
+/// scan. Unix device+inode covers hard links and symlinked ancestors; other
+/// platforms (or an unreadable path) fall back to canonical path identity.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum FileIdentityKey {
+    #[cfg(unix)]
+    Unix {
+        dev: u64,
+        ino: u64,
+    },
+    Path(PathBuf),
+}
+
+#[must_use]
+pub(crate) fn file_identity_key(path: &std::path::Path) -> FileIdentityKey {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(metadata) = std::fs::metadata(path) {
+            return FileIdentityKey::Unix {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            };
+        }
+    }
+    FileIdentityKey::Path(std::fs::canonicalize(path).unwrap_or_else(|_| dedupe_path_key(path)))
+}
+
 /// Minimal percent-decoding for URI path components (RFC 3986).
 ///
 /// Decodes `%XX` byte escapes and leaves every other byte untouched;

@@ -105,8 +105,7 @@ fn connector_without_key_stores_none() {
 // =========================================================================
 
 fn find_conversation_dirs(base: &Path) -> Vec<(PathBuf, bool)> {
-    let mut failures =
-        crate::connectors::checked_scan::ScanFailures::sources("ChatGPT test");
+    let mut failures = crate::connectors::checked_scan::ScanFailures::sources("ChatGPT test");
     let dirs = ChatGptConnector::find_conversation_dirs(base, &mut failures);
     failures.finish().unwrap();
     dirs
@@ -283,8 +282,13 @@ fn bounded_binary_read_preserves_encrypted_conversations() {
     let mut bytes = nonce_bytes.to_vec();
     bytes.extend(cipher.encrypt(&nonce, plaintext.as_slice()).unwrap());
     fs::write(&path, bytes).unwrap();
-    let connector = ChatGptConnector { encryption_key: Some(key) };
-    let conv = connector.parse_conversation_file(&path, None, true).unwrap().unwrap();
+    let connector = ChatGptConnector {
+        encryption_key: Some(key),
+    };
+    let conv = connector
+        .parse_conversation_file(&path, None, true)
+        .unwrap()
+        .unwrap();
     assert_eq!(conv.messages[0].content, "hello");
     assert_eq!(conv.metadata["encrypted"], true);
 }
@@ -294,9 +298,14 @@ fn bounded_binary_read_reports_oversized_sources() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("oversized.json");
     let file = fs::File::create(&path).unwrap();
-    file.set_len(super::super::utils::MAX_SCAN_FILE_BYTES + 1).unwrap();
-    let connector = ChatGptConnector { encryption_key: None };
-    let error = connector.parse_conversation_file(&path, None, false).unwrap_err();
+    file.set_len(super::super::utils::MAX_SCAN_FILE_BYTES + 1)
+        .unwrap();
+    let connector = ChatGptConnector {
+        encryption_key: None,
+    };
+    let error = connector
+        .parse_conversation_file(&path, None, false)
+        .unwrap_err();
     assert!(error.to_string().contains("100 MiB"));
 }
 
@@ -1247,12 +1256,18 @@ fn scan_mixed_valid_and_invalid_conversation_files() {
     };
     let ctx = ScanContext::local_default(dir.path().to_path_buf(), None);
     let mut convs = Vec::new();
-    let error = connector.scan_with_callback(&ctx, &mut |conv| {
-        convs.push(conv);
-        Ok(())
-    }).unwrap_err();
+    let error = connector
+        .scan_with_callback(&ctx, &mut |conv| {
+            convs.push(conv);
+            Ok(())
+        })
+        .unwrap_err();
     assert!(error.to_string().contains("bad.json"));
-    assert_eq!(convs.len(), 1, "healthy sources are emitted before the deferred error");
+    assert_eq!(
+        convs.len(),
+        1,
+        "healthy sources are emitted before the deferred error"
+    );
     assert_eq!(convs[0].messages[0].content, "Valid conversation");
 }
 
@@ -1335,13 +1350,147 @@ fn mapping_keeps_branch_identity_and_current_node_without_dropping_retries() {
         }
     });
     fs::write(&file, conversation.to_string()).unwrap();
-    let connector = ChatGptConnector { encryption_key: None };
-    let parsed = connector.parse_conversation_file(&file, None, false).unwrap().unwrap();
+    let connector = ChatGptConnector {
+        encryption_key: None,
+    };
+    let parsed = connector
+        .parse_conversation_file(&file, None, false)
+        .unwrap()
+        .unwrap();
     assert_eq!(parsed.messages.len(), 3);
     assert_eq!(parsed.metadata["current_node"], "retry-b");
-    assert_eq!(parsed.metadata["mapping_graph"]["user"]["children"], json!(["retry-a","retry-b"]));
+    assert_eq!(
+        parsed.metadata["mapping_graph"]["user"]["children"],
+        json!(["retry-a", "retry-b"])
+    );
     assert!(parsed.metadata["mapping_graph"].get("root").is_some());
-    let retry = parsed.messages.iter().find(|message| message.extra["id"] == "b").unwrap();
+    let retry = parsed
+        .messages
+        .iter()
+        .find(|message| message.extra["id"] == "b")
+        .unwrap();
     assert_eq!(retry.extra["cass"]["chatgpt_graph"]["node_id"], "retry-b");
     assert_eq!(retry.extra["cass"]["chatgpt_graph"]["parent_id"], "user");
+}
+
+#[test]
+fn mapping_parts_flatten_object_text_and_preserve_text_with_tool_blocks() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("object_parts.json");
+    let conversation = json!({
+        "id": "object-parts",
+        "mapping": {
+            "node": {
+                "message": {
+                    "id": "m-object",
+                    "author": {"role": "assistant"},
+                    "content": {"parts": [
+                        {"content_type": "text", "text": "Visible answer"},
+                        {"content_type": "multimodal_text", "text": "with modality text"},
+                        {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "src/lib.rs"}},
+                        {"content_type": "image", "content": "AAABBBCCCDDD-opaque-bytes"}
+                    ]},
+                    "create_time": 1700000001.0
+                }
+            }
+        }
+    });
+    fs::write(&file, conversation.to_string()).unwrap();
+
+    let connector = ChatGptConnector {
+        encryption_key: None,
+    };
+    let parsed = connector
+        .parse_conversation_file(&file, None, false)
+        .unwrap()
+        .expect("typed object parts produce a conversation");
+
+    assert_eq!(parsed.messages.len(), 1);
+    let message = &parsed.messages[0];
+    assert!(message.content.contains("Visible answer"));
+    assert!(message.content.contains("with modality text"));
+    assert!(message.content.contains("[Tool: Read]"));
+    assert!(!message.content.contains("opaque-bytes"));
+    assert_eq!(message.invocations.len(), 1);
+    assert_eq!(message.invocations[0].name, "Read");
+}
+
+#[test]
+fn fallback_messages_flatten_array_typed_content() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("array_content.json");
+    let conversation = json!({
+        "id": "array-content",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "please inspect"},
+                    {"type": "text", "text": "the typed array"}
+                ],
+                "timestamp": 1700000000000i64
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": "inspection complete"},
+                    {"type": "image", "content": "base64-opaque-image"}
+                ],
+                "timestamp": 1700000001000i64
+            }
+        ]
+    });
+    fs::write(&file, conversation.to_string()).unwrap();
+
+    let connector = ChatGptConnector {
+        encryption_key: None,
+    };
+    let parsed = connector
+        .parse_conversation_file(&file, None, false)
+        .unwrap()
+        .expect("array content is not dropped");
+
+    assert_eq!(parsed.messages.len(), 2);
+    assert_eq!(
+        parsed.messages[0].content,
+        "please inspect\nthe typed array"
+    );
+    assert_eq!(parsed.messages[1].content, "inspection complete");
+}
+
+#[test]
+fn fallback_messages_keep_real_text_alongside_tool_call_nodes() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("mixed_tool_content.json");
+    let conversation = json!({
+        "id": "mixed-tool-content",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": "I will read the file first."},
+                    {"type": "tool_use", "id": "toolu_mixed", "name": "Read", "input": {"file_path": "a.rs"}}
+                ],
+                "timestamp": 1700000000000i64
+            }
+        ]
+    });
+    fs::write(&file, conversation.to_string()).unwrap();
+
+    let connector = ChatGptConnector {
+        encryption_key: None,
+    };
+    let parsed = connector
+        .parse_conversation_file(&file, None, false)
+        .unwrap()
+        .expect("mixed text/tool content is retained");
+    assert_eq!(parsed.messages.len(), 1);
+    assert!(
+        parsed.messages[0]
+            .content
+            .contains("I will read the file first.")
+    );
+    assert!(parsed.messages[0].content.contains("[Tool: Read]"));
+    assert_eq!(parsed.messages[0].invocations.len(), 1);
+    assert_eq!(parsed.messages[0].invocations[0].name, "Read");
 }

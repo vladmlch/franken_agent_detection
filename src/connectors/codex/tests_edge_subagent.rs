@@ -324,17 +324,21 @@ fn invalid_utf8_requires_retry_instead_of_partial_success() {
     );
 
     fs::write(sessions.join("rollout-badbytes.jsonl"), &bytes).unwrap();
-    fs::write(sessions.join("rollout-good.jsonl"),
+    fs::write(
+        sessions.join("rollout-good.jsonl"),
         "{\"type\":\"response_item\",\"payload\":{\"role\":\"user\",\"content\":\"Healthy\"}}\n",
-    ).unwrap();
+    )
+    .unwrap();
 
     let connector = CodexConnector::new();
     let ctx = ScanContext::local_default(codex_dir.clone(), None);
     let mut conversations = Vec::new();
-    let error = connector.scan_with_callback(&ctx, &mut |conv| {
-        conversations.push(conv);
-        Ok(())
-    }).expect_err("invalid UTF-8 must not certify partial history");
+    let error = connector
+        .scan_with_callback(&ctx, &mut |conv| {
+            conversations.push(conv);
+            Ok(())
+        })
+        .expect_err("invalid UTF-8 must not certify partial history");
     assert!(error.to_string().contains("rollout-badbytes.jsonl"));
     assert_eq!(
         error
@@ -351,9 +355,9 @@ fn invalid_utf8_requires_retry_instead_of_partial_success() {
     );
     assert_eq!(conversations.len(), 1);
     assert_eq!(conversations[0].messages[0].content, "Healthy");
-    let error = connector.scan_with_callback(&ctx, &mut |_| {
-        anyhow::bail!("callback cancelled")
-    }).unwrap_err();
+    let error = connector
+        .scan_with_callback(&ctx, &mut |_| anyhow::bail!("callback cancelled"))
+        .unwrap_err();
     assert_eq!(error.to_string(), "callback cancelled");
 }
 
@@ -806,12 +810,21 @@ fn token_counts_do_not_cross_the_latest_user_boundary() {
             token_event(100, 10),
             json!({"type":"response_item","payload":{"role":"user","content":"second"}}),
             token_event(999, 888),
-        ].map(|record| record.to_string()).join("\n");
-        let conversations = scan_codex_rollouts(&[("rollout-2026-11-12T00-00-00-bounded.jsonl", &records)]);
+        ]
+        .map(|record| record.to_string())
+        .join("\n");
+        let conversations =
+            scan_codex_rollouts(&[("rollout-2026-11-12T00-00-00-bounded.jsonl", &records)]);
         let messages = &conversations[0].messages;
         assert_eq!(messages.len(), 3);
-        assert_eq!(messages[1].extra["cass"]["token_usage"]["input_tokens"], 100);
-        assert_eq!(messages[1].extra["cass"]["token_usage"]["output_tokens"], 10);
+        assert_eq!(
+            messages[1].extra["cass"]["token_usage"]["input_tokens"],
+            100
+        );
+        assert_eq!(
+            messages[1].extra["cass"]["token_usage"]["output_tokens"],
+            10
+        );
         assert!(messages[2].extra.pointer("/cass/token_usage").is_none());
     }
 }

@@ -774,3 +774,58 @@ fn extract_from_db_skips_null_value_rows_in_item_table() {
     let convs = CursorConnector::extract_from_db(&db_path, None, &|| {}).unwrap();
     assert_eq!(convs.len(), 1);
 }
+
+#[test]
+fn parse_bubble_blank_text_falls_back_to_raw_text_and_message() {
+    for (fallback_key, fallback_value) in
+        [("rawText", "raw text body"), ("message", "message body")]
+    {
+        let bubble = json!({
+            "text": "",
+            fallback_key: fallback_value,
+            "type": "user"
+        });
+        let msg = CursorConnector::parse_bubble(&bubble, 0)
+            .unwrap_or_else(|| panic!("blank text must not shadow {fallback_key}"));
+        assert_eq!(msg.content, fallback_value);
+    }
+}
+
+#[test]
+fn parse_bubble_whitespace_text_falls_back_to_string_content() {
+    let bubble = json!({
+        "text": "   \n\t  ",
+        "content": "structured fallback body",
+        "type": "assistant"
+    });
+    let msg = CursorConnector::parse_bubble(&bubble, 0).expect("content fallback used");
+    assert_eq!(msg.content, "structured fallback body");
+}
+
+#[test]
+fn parse_bubble_blank_text_falls_back_to_array_content() {
+    let bubble = json!({
+        "text": "",
+        "content": [
+            {"type": "text", "text": "array block body"},
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "src/main.rs"}}
+        ],
+        "type": "assistant"
+    });
+    let msg = CursorConnector::parse_bubble(&bubble, 0).expect("array content fallback used");
+    assert!(msg.content.contains("array block body"));
+    assert!(msg.content.contains("[Tool: Read - src/main.rs]"));
+}
+
+#[test]
+fn parse_bubble_blank_intermediate_fields_do_not_shadow_later_content() {
+    let bubble = json!({
+        "text": "",
+        "rawText": " \n ",
+        "content": "",
+        "message": "last fallback body",
+        "type": "user"
+    });
+    let msg = CursorConnector::parse_bubble(&bubble, 0).expect("later fallback used");
+    assert_eq!(msg.content, "last fallback body");
+}

@@ -38,10 +38,16 @@ fn blank_assistant_usage_is_retained_without_emitting_zero_usage_turns() {
         json!({"type":"assistant","requestId":"drop","message":{
             "role":"assistant","content":[],"usage":{"input_tokens":0,"output_tokens":0}
         }}),
-    ].map(|record| record.to_string()).join("\n");
+    ]
+    .map(|record| record.to_string())
+    .join("\n");
     let parsed = parse_claude_records(
-        std::io::Cursor::new(records.clone()), std::path::Path::new("usage.jsonl"), ClaudeFlavor::Claude,
-    ).unwrap().unwrap();
+        std::io::Cursor::new(records.clone()),
+        std::path::Path::new("usage.jsonl"),
+        ClaudeFlavor::Claude,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(parsed.messages.len(), 2);
     let message = &parsed.messages[1];
     assert_eq!(message.role, "assistant");
@@ -52,8 +58,12 @@ fn blank_assistant_usage_is_retained_without_emitting_zero_usage_turns() {
     assert_eq!(usage.output_tokens, Some(35));
 
     let qoder_parsed = parse_claude_records(
-        std::io::Cursor::new(records), std::path::Path::new("usage.jsonl"), ClaudeFlavor::Qoder,
-    ).unwrap().unwrap();
+        std::io::Cursor::new(records),
+        std::path::Path::new("usage.jsonl"),
+        ClaudeFlavor::Qoder,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(
         qoder_parsed.messages.len(),
         1,
@@ -539,7 +549,8 @@ fn discover_source_files_skips_explicitly_excluded_session_path() {
     let discovered = ClaudeCodeConnector::discover_sources_with_exclusions(
         &ctx,
         std::slice::from_ref(&active_session),
-    ).unwrap();
+    )
+    .unwrap();
 
     let source_paths: Vec<_> = discovered
         .into_iter()

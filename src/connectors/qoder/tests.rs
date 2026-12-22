@@ -856,7 +856,12 @@ fn main_sqlite_title_store_precedence_and_hermeticity() {
     assert_eq!(hermetic_db_wins.title.as_deref(), Some("From sidecar"));
 }
 
-#[cfg(any(feature = "cursor", feature = "opencode", feature = "devin", feature = "qoder-sqlite"))]
+#[cfg(any(
+    feature = "cursor",
+    feature = "opencode",
+    feature = "devin",
+    feature = "qoder-sqlite"
+))]
 #[test]
 #[allow(clippy::too_many_lines)]
 fn title_store_wal_drives_freshness_boundaries_and_exclusions() {
@@ -867,28 +872,44 @@ fn title_store_wal_drives_freshness_boundaries_and_exclusions() {
     fs::create_dir_all(&projects).unwrap();
     let id = "11111111-1111-4111-8111-111111111111";
     let transcript = projects.join(format!("{id}.jsonl"));
-    fs::write(&transcript,
+    fs::write(
+        &transcript,
         r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"Prompt"}}"#,
-    ).unwrap();
+    )
+    .unwrap();
     let db = temp.path().join("main.sqlite");
     let writer = Connection::open(db.to_str().unwrap()).unwrap();
     writer.execute("PRAGMA journal_mode = WAL;").unwrap();
-    writer.execute_batch(&format!(
-        "CREATE TABLE chat_sessions (session_id TEXT PRIMARY KEY, title TEXT);
+    writer
+        .execute_batch(&format!(
+            "CREATE TABLE chat_sessions (session_id TEXT PRIMARY KEY, title TEXT);
          INSERT INTO chat_sessions VALUES ('{id}', 'WAL title');"
-    )).unwrap();
+        ))
+        .unwrap();
     let wal = temp.path().join("main.sqlite-wal");
     let shm = temp.path().join("main.sqlite-shm");
     assert!(wal.is_file());
     for path in [&transcript, &db, &shm] {
         if path.is_file() {
-            fs::OpenOptions::new().write(true).open(path).unwrap()
-                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+                .unwrap();
         }
     }
-    fs::OpenOptions::new().write(true).open(&wal).unwrap()
-        .set_modified(UNIX_EPOCH + Duration::from_secs(1_760_000_000)).unwrap();
-    let ctx = ScanContext::with_roots(temp.path().join("state"), vec![ScanRoot::local(projects)], Some(1_750_000_000_000));
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_760_000_000))
+        .unwrap();
+    let ctx = ScanContext::with_roots(
+        temp.path().join("state"),
+        vec![ScanRoot::local(projects)],
+        Some(1_750_000_000_000),
+    );
     let resolve = |_: &Path| Some(db.clone());
     let inventory = QoderConnector::discover_sources_with_title_resolver(&ctx, &resolve).unwrap();
     assert!(inventory.iter().any(|source| source.source_path == db));
@@ -899,36 +920,88 @@ fn title_store_wal_drives_freshness_boundaries_and_exclusions() {
         completions.push(completion.clone());
         Ok(())
     };
-    scan_qoder_with_title_resolver(&ctx, &[], &mut SourceScanHooks {
-        should_scan_source: None, on_source_complete: Some(&mut on_complete),
-    }, &resolve, &mut |conversation| { conversations.push(conversation); Ok(()) }).unwrap();
+    scan_qoder_with_title_resolver(
+        &ctx,
+        &[],
+        &mut SourceScanHooks {
+            should_scan_source: None,
+            on_source_complete: Some(&mut on_complete),
+        },
+        &resolve,
+        &mut |conversation| {
+            conversations.push(conversation);
+            Ok(())
+        },
+    )
+    .unwrap();
     assert_eq!(conversations[0].title.as_deref(), Some("WAL title"));
-    assert!(completions[0].required_sidecars.iter().any(|source| source.source_path == db));
-    assert!(completions[0].required_sidecars.iter().any(|source| source.source_path == wal));
+    assert!(
+        completions[0]
+            .required_sidecars
+            .iter()
+            .any(|source| source.source_path == db)
+    );
+    assert!(
+        completions[0]
+            .required_sidecars
+            .iter()
+            .any(|source| source.source_path == wal)
+    );
 
     let mut full = ctx.clone();
     full.since_ts = None;
     let sidecar = transcript.with_file_name(format!("{id}-session.json"));
     fs::write(&sidecar, r#"{"title":"Excluded sidecar"}"#).unwrap();
     let mut excluded = Vec::new();
-    scan_qoder_with_title_resolver(&full, &[wal.clone(), sidecar], &mut SourceScanHooks::default(),
-        &resolve, &mut |conversation| { excluded.push(conversation); Ok(()) },
-    ).unwrap();
+    scan_qoder_with_title_resolver(
+        &full,
+        &[wal.clone(), sidecar],
+        &mut SourceScanHooks::default(),
+        &resolve,
+        &mut |conversation| {
+            excluded.push(conversation);
+            Ok(())
+        },
+    )
+    .unwrap();
     assert_eq!(excluded[0].title.as_deref(), Some("Prompt"));
 
     let mut completed = 0;
-    let mut on_complete = |_: &SourceCompletion| { completed += 1; Ok(()) };
-    scan_qoder_with_title_resolver(&full, &[], &mut SourceScanHooks {
-        should_scan_source: None, on_source_complete: Some(&mut on_complete),
-    }, &resolve, &mut |_| {
-        fs::OpenOptions::new().write(true).open(&wal).unwrap()
-            .set_modified(UNIX_EPOCH + Duration::from_secs(1_760_000_005)).unwrap();
+    let mut on_complete = |_: &SourceCompletion| {
+        completed += 1;
         Ok(())
-    }).unwrap();
-    assert_eq!(completed, 0, "changed title dependencies must withhold completion");
+    };
+    scan_qoder_with_title_resolver(
+        &full,
+        &[],
+        &mut SourceScanHooks {
+            should_scan_source: None,
+            on_source_complete: Some(&mut on_complete),
+        },
+        &resolve,
+        &mut |_| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&wal)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_760_000_005))
+                .unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        completed, 0,
+        "changed title dependencies must withhold completion"
+    );
 }
 
-#[cfg(any(feature = "cursor", feature = "opencode", feature = "devin", feature = "qoder-sqlite"))]
+#[cfg(any(
+    feature = "cursor",
+    feature = "opencode",
+    feature = "devin",
+    feature = "qoder-sqlite"
+))]
 #[test]
 #[allow(clippy::too_many_lines)]
 fn should_scan_targets_only_transcript_not_title_db_sidecars() {
@@ -1002,12 +1075,37 @@ fn should_scan_targets_only_transcript_not_title_db_sidecars() {
     assert_eq!(conversations.len(), 1);
     assert_eq!(completions.len(), 1);
     assert_eq!(completions[0].source.source_path, transcript);
-    assert!(completions[0].required_sidecars.iter().any(|s| s.source_path == sidecar));
-    assert!(completions[0].required_sidecars.iter().any(|s| s.source_path == db));
-    assert!(completions[0].required_sidecars.iter().any(|s| s.source_path == wal));
-    assert!(completions[0].required_sidecars.iter().any(|s| s.source_path == journal));
+    assert!(
+        completions[0]
+            .required_sidecars
+            .iter()
+            .any(|s| s.source_path == sidecar)
+    );
+    assert!(
+        completions[0]
+            .required_sidecars
+            .iter()
+            .any(|s| s.source_path == db)
+    );
+    assert!(
+        completions[0]
+            .required_sidecars
+            .iter()
+            .any(|s| s.source_path == wal)
+    );
+    assert!(
+        completions[0]
+            .required_sidecars
+            .iter()
+            .any(|s| s.source_path == journal)
+    );
     if shm.is_file() {
-        assert!(completions[0].required_sidecars.iter().any(|s| s.source_path == shm));
+        assert!(
+            completions[0]
+                .required_sidecars
+                .iter()
+                .any(|s| s.source_path == shm)
+        );
     }
 
     // Simulate a host ledger that only keys entries by transcript.jsonl:
@@ -1046,7 +1144,12 @@ fn should_scan_targets_only_transcript_not_title_db_sidecars() {
     assert_eq!(second_completions, 0);
 }
 
-#[cfg(any(feature = "cursor", feature = "opencode", feature = "devin", feature = "qoder-sqlite"))]
+#[cfg(any(
+    feature = "cursor",
+    feature = "opencode",
+    feature = "devin",
+    feature = "qoder-sqlite"
+))]
 #[test]
 #[allow(clippy::too_many_lines)]
 fn checkpointed_title_store_tracks_absent_wal_and_journal_in_required_sidecars() {
@@ -1087,7 +1190,10 @@ fn checkpointed_title_store_tracks_absent_wal_and_journal_in_required_sidecars()
 
     let wal = temp.path().join("main.sqlite-wal");
     let journal = temp.path().join("main.sqlite-journal");
-    assert!(!wal.exists(), "fixture must start checkpointed with no -wal");
+    assert!(
+        !wal.exists(),
+        "fixture must start checkpointed with no -wal"
+    );
     assert!(!journal.exists(), "fixture must start with no -journal");
 
     let resolve = |_: &Path| Some(db.clone());
@@ -1141,9 +1247,21 @@ fn checkpointed_title_store_tracks_absent_wal_and_journal_in_required_sidecars()
     )
     .unwrap();
     assert_eq!(conversations.len(), 1);
-    assert_eq!(conversations[0].title.as_deref(), Some("Checkpointed title"));
-    assert_eq!(completions.len(), 1, "absent-to-absent sidecars must still complete");
-    assert!(completions[0].required_sidecars.iter().any(|s| s.source_path == db));
+    assert_eq!(
+        conversations[0].title.as_deref(),
+        Some("Checkpointed title")
+    );
+    assert_eq!(
+        completions.len(),
+        1,
+        "absent-to-absent sidecars must still complete"
+    );
+    assert!(
+        completions[0]
+            .required_sidecars
+            .iter()
+            .any(|s| s.source_path == db)
+    );
     assert!(
         completions[0]
             .required_sidecars
@@ -1155,7 +1273,9 @@ fn checkpointed_title_store_tracks_absent_wal_and_journal_in_required_sidecars()
         completions[0]
             .required_sidecars
             .iter()
-            .any(|s| s.source_path == journal && s.size_bytes.is_none() && s.modified_at_ms.is_none()),
+            .any(|s| s.source_path == journal
+                && s.size_bytes.is_none()
+                && s.modified_at_ms.is_none()),
         "checkpointed scan must record absent main.sqlite-journal in required_sidecars"
     );
 
@@ -1179,10 +1299,18 @@ fn checkpointed_title_store_tracks_absent_wal_and_journal_in_required_sidecars()
         },
     )
     .unwrap();
-    assert_eq!(mid_parse_completions, 0, "newly appeared -wal must withhold completion");
+    assert_eq!(
+        mid_parse_completions, 0,
+        "newly appeared -wal must withhold completion"
+    );
 }
 
-#[cfg(any(feature = "cursor", feature = "opencode", feature = "devin", feature = "qoder-sqlite"))]
+#[cfg(any(
+    feature = "cursor",
+    feature = "opencode",
+    feature = "devin",
+    feature = "qoder-sqlite"
+))]
 #[test]
 fn discover_sources_emits_shared_title_database_only_once() {
     use crate::connectors::sqlite_sync::Connection;

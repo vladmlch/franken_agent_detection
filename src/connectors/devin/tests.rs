@@ -295,7 +295,7 @@ fn extract_honors_since_ts_on_last_activity() {
     let db_path = dir.path().join("sessions.db");
     seed_reference_store(&db_path);
     assert_eq!(
-        DevinConnector::extract_from_sqlite(&db_path, Some(1_786_004_400_001))
+        DevinConnector::extract_from_sqlite(&db_path, Some(1_786_004_401_001))
             .unwrap()
             .len(),
         0
@@ -349,7 +349,7 @@ fn extract_tolerates_a_store_without_the_hidden_column() {
 }
 
 #[test]
-fn walk_main_chain_stops_on_cycles_and_missing_parents() {
+fn walk_main_chain_reports_cycles_missing_parents_and_depth_as_typed_errors() {
     let parents: HashMap<i64, Option<i64>> = HashMap::from([
         (1, None),
         (2, Some(1)),
@@ -357,23 +357,35 @@ fn walk_main_chain_stops_on_cycles_and_missing_parents() {
         (9, Some(9)),
         (10, Some(11)),
     ]);
-    assert_eq!(walk_main_chain(&parents, 3), vec![1, 2, 3]);
+    assert_eq!(walk_main_chain(&parents, 3).unwrap(), vec![1, 2, 3]);
     assert_eq!(
         walk_main_chain(&parents, 9),
-        vec![9],
-        "self-cycle terminates"
+        Err(DevinChainIntegrityError::Cycle { node_id: 9 })
     );
     assert_eq!(
         walk_main_chain(&parents, 10),
-        vec![10],
-        "missing parent ends the chain"
+        Err(DevinChainIntegrityError::MissingParent { node_id: 11 })
     );
-    assert!(
-        walk_main_chain(&parents, 42).is_empty(),
-        "unknown tip is no chain"
+    assert_eq!(
+        walk_main_chain(&parents, 42),
+        Err(DevinChainIntegrityError::MissingParent { node_id: 42 })
     );
     let cycle: HashMap<i64, Option<i64>> = HashMap::from([(1, Some(2)), (2, Some(1))]);
-    assert_eq!(walk_main_chain(&cycle, 1), vec![2, 1]);
+    assert_eq!(
+        walk_main_chain(&cycle, 1),
+        Err(DevinChainIntegrityError::Cycle { node_id: 1 })
+    );
+
+    let max_depth_i64 = i64::try_from(MAX_CHAIN_DEPTH).expect("chain depth fits i64");
+    let deep: HashMap<i64, Option<i64>> = (1..=(max_depth_i64 + 1))
+        .map(|node| (node, (node > 1).then_some(node - 1)))
+        .collect();
+    assert_eq!(
+        walk_main_chain(&deep, max_depth_i64 + 1),
+        Err(DevinChainIntegrityError::MaxDepthExceeded {
+            max_depth: MAX_CHAIN_DEPTH
+        })
+    );
 }
 
 #[test]
@@ -828,8 +840,9 @@ fn cli_subagent_handles_legacy_schema_and_empty_or_gated_subtrees() {
     assert_eq!(sub.messages[0].content, "legacy child");
     assert!(sub.workspace.is_none());
 
-    // `since_ts` newer than `last_activity_at` (200s -> 200_000ms) skips both main and subagents.
-    let gated = DevinConnector::extract_from_sqlite(&db, Some(200_001)).unwrap();
+    // `since_ts` more than the one-second rounding slack beyond
+    // `last_activity_at` (200s -> 200_000ms) skips both main and subagents.
+    let gated = DevinConnector::extract_from_sqlite(&db, Some(201_001)).unwrap();
     assert!(gated.is_empty());
 }
 
@@ -887,9 +900,10 @@ fn sqlite_extract_keeps_one_snapshot_across_session_and_message_queries() {
     )
     .unwrap();
     assert!(mutated.load(Ordering::SeqCst));
-    assert_eq!(first.len(), 1);
+    assert!(first.chain_failures.is_empty());
+    assert_eq!(first.conversations.len(), 1);
     assert_eq!(
-        first[0].messages[0].content, "before",
+        first.conversations[0].messages[0].content, "before",
         "message queries must not see a commit newer than the sessions query"
     );
 
@@ -898,4 +912,255 @@ fn sqlite_extract_keeps_one_snapshot_across_session_and_message_queries() {
     let second = DevinConnector::extract_from_sqlite_connection(&reader, &db_path, None).unwrap();
     assert_eq!(second.len(), 1);
     assert_eq!(second[0].messages[0].content, "after");
+}
+
+fn insert_user_turn(
+    conn: &Connection,
+    node_id: i64,
+    session_id: &str,
+    parent: Option<i64>,
+    text: &str,
+) {
+    insert_node(
+        conn,
+        node_id,
+        session_id,
+        parent,
+        &json!({"role": "user", "content": text, "metadata": {"is_user_input": true}}),
+        1_700_000_000 + node_id,
+    );
+}
+
+#[test]
+fn sqlite_incremental_same_second_watermark_keeps_second_granularity_session() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("sessions.db");
+    let conn = open_test_connection(&db_path);
+    create_schema(&conn);
+    insert_session(
+        &conn,
+        "same-second",
+        "same second",
+        "/work/devin",
+        1_700_000_000,
+        1_700_000_000,
+        Some(1),
+        0,
+    );
+    insert_user_turn(
+        &conn,
+        1,
+        "same-second",
+        None,
+        "updated inside the watermark second",
+    );
+    insert_session(
+        &conn,
+        "outside-slack",
+        "outside slack",
+        "/work/devin",
+        1_699_999_999,
+        1_699_999_999,
+        Some(2),
+        0,
+    );
+    insert_user_turn(
+        &conn,
+        2,
+        "outside-slack",
+        None,
+        "too old even with rounding slack",
+    );
+    drop(conn);
+
+    // The host watermark has millisecond precision while the store rounds
+    // the outer session timestamps to whole seconds.
+    let convs = DevinConnector::extract_from_sqlite(&db_path, Some(1_700_000_000_500)).unwrap();
+    assert_eq!(convs.len(), 1);
+    assert_eq!(convs[0].external_id.as_deref(), Some("same-second"));
+}
+
+#[test]
+fn sqlite_incremental_null_outer_timestamp_falls_through_to_messages() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("sessions.db");
+    let conn = open_test_connection(&db_path);
+    create_schema(&conn);
+    conn.execute_compat(
+        "INSERT INTO sessions (id, title, working_directory, backend_type, model, agent_mode, \
+             created_at, last_activity_at, main_chain_id, hidden) \
+             VALUES (?1, ?2, ?3, 'Windsurf', 'swe-1-7', 'bypass', NULL, NULL, ?4, 0)",
+        params!["null-outer-ts", "null timestamps", "/work/devin", 1_i64],
+    )
+    .unwrap();
+    insert_node(
+        &conn,
+        1,
+        "null-outer-ts",
+        None,
+        &json!({"role": "user", "content": "must not become epoch zero", "metadata": {"is_user_input": true}}),
+        1_800_000_000,
+    );
+    drop(conn);
+
+    let convs = DevinConnector::extract_from_sqlite(&db_path, Some(1_800_000_000_000)).unwrap();
+    assert_eq!(convs.len(), 1);
+    assert_eq!(convs[0].external_id.as_deref(), Some("null-outer-ts"));
+    assert!(
+        convs[0]
+            .messages
+            .iter()
+            .any(|message| message.content.contains("must not become epoch zero"))
+    );
+}
+
+#[test]
+fn sqlite_incremental_null_outer_timestamp_with_unknown_message_time_is_not_zero() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("sessions.db");
+    let conn = open_test_connection(&db_path);
+    create_schema(&conn);
+    conn.execute_compat(
+        "INSERT INTO sessions (id, title, working_directory, backend_type, model, agent_mode,              created_at, last_activity_at, main_chain_id, hidden)              VALUES (?1, ?2, ?3, 'Windsurf', 'swe-1-7', 'bypass', NULL, NULL, ?4, 0)",
+        params!["null-unknown", "null unknown timestamps", "/work/devin", 1_i64],
+    )
+    .unwrap();
+    insert_node(
+        &conn,
+        1,
+        "null-unknown",
+        None,
+        &json!({"role": "user", "content": "unknown time stays visible", "metadata": {"is_user_input": true}}),
+        0,
+    );
+    drop(conn);
+
+    let convs = DevinConnector::extract_from_sqlite(&db_path, Some(1_800_000_000_000)).unwrap();
+    assert_eq!(convs.len(), 1);
+    assert_eq!(convs[0].external_id.as_deref(), Some("null-unknown"));
+    assert_eq!(convs[0].messages[0].created_at, None);
+}
+
+fn seed_chain_integrity_failure_store(db_path: &Path, mode: &str) {
+    let conn = open_test_connection(db_path);
+    create_schema(&conn);
+    insert_session(
+        &conn,
+        "healthy",
+        "healthy sibling",
+        "/work/devin",
+        1_700_000_000,
+        1_700_000_001,
+        Some(1),
+        0,
+    );
+    insert_user_turn(&conn, 1, "healthy", None, "healthy sibling survives");
+    insert_session(
+        &conn,
+        "damaged",
+        "damaged chain",
+        "/work/devin",
+        1_700_000_000,
+        1_700_000_001,
+        Some(10),
+        0,
+    );
+    match mode {
+        "cycle" => {
+            insert_user_turn(&conn, 10, "damaged", Some(11), "cycle ten");
+            insert_user_turn(&conn, 11, "damaged", Some(10), "cycle eleven");
+        }
+        "missing-parent" => {
+            insert_user_turn(&conn, 10, "damaged", Some(99), "missing parent");
+        }
+        "depth" => {
+            // 50k autocommitted rows would make the regression unnecessarily
+            // slow. One explicit transaction still builds the exact production
+            // shape: a tip whose parent chain has MAX_CHAIN_DEPTH + 1 nodes.
+            let payload = r#"{"role":"user","content":"depth","metadata":{"is_user_input":true}}"#;
+            let mut batch = String::from("BEGIN;");
+            let mut rows = Vec::new();
+            rows.push(format!("(10, 'damaged', -1, '{payload}', 1700000000)"));
+            for node_id in -i64::try_from(MAX_CHAIN_DEPTH).expect("chain depth fits i64")..=-1 {
+                let parent =
+                    if node_id == -i64::try_from(MAX_CHAIN_DEPTH).expect("chain depth fits i64") {
+                        "NULL".to_string()
+                    } else {
+                        (node_id - 1).to_string()
+                    };
+                rows.push(format!(
+                    "({node_id}, 'damaged', {parent}, '{payload}', 1700000000)"
+                ));
+                if rows.len() == 500 {
+                    batch.push_str(
+                        "INSERT INTO message_nodes (node_id, session_id, parent_node_id, chat_message, created_at) VALUES ",
+                    );
+                    batch.push_str(&rows.join(","));
+                    batch.push(';');
+                    rows.clear();
+                }
+            }
+            if !rows.is_empty() {
+                batch.push_str(
+                    "INSERT INTO message_nodes (node_id, session_id, parent_node_id, chat_message, created_at) VALUES ",
+                );
+                batch.push_str(&rows.join(","));
+                batch.push(';');
+            }
+            batch.push_str("COMMIT;");
+            conn.execute_batch(&batch).unwrap();
+        }
+        other => unreachable!("unknown integrity failure mode {other}"),
+    }
+    drop(conn);
+}
+
+#[test]
+fn chain_integrity_failures_emit_siblings_but_fail_closed_without_completion() {
+    for mode in ["cycle", "missing-parent", "depth"] {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("sessions.db");
+        seed_chain_integrity_failure_store(&db_path, mode);
+        let connector = DevinConnector::new();
+        let ctx = ScanContext::with_roots(
+            dir.path().join("cass-data"),
+            vec![ScanRoot::local(db_path.clone())],
+            None,
+        );
+        let mut completions = 0usize;
+        let mut emitted = Vec::new();
+        let scan_result = {
+            let mut on_complete = |_: &SourceCompletion| {
+                completions += 1;
+                Ok(())
+            };
+            let mut hooks = SourceScanHooks {
+                should_scan_source: None,
+                on_source_complete: Some(&mut on_complete),
+            };
+            connector.scan_with_source_boundaries(&ctx, &mut hooks, &mut |conversation| {
+                emitted.push(conversation.external_id.clone().unwrap_or_default());
+                Ok(())
+            })
+        };
+        let error = scan_result.unwrap_err();
+        let chain = format!("{error:#}");
+        assert!(
+            chain.contains("Devin scan incomplete"),
+            "{mode}: failure must be recorded as a scan failure: {chain}"
+        );
+        assert!(
+            chain.contains("damaged main chain") || chain.contains("main chain"),
+            "{mode}: failure must name chain reconstruction: {chain}"
+        );
+        assert_eq!(
+            emitted,
+            vec!["healthy".to_string()],
+            "{mode}: the valid sibling session must still stream"
+        );
+        assert_eq!(
+            completions, 0,
+            "{mode}: a partially reconstructed store must not be certified complete"
+        );
+    }
 }

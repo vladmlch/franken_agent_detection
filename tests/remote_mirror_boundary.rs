@@ -164,7 +164,10 @@ mod cursor {
                 Ok(())
             })
             .expect_err("dangling selected leaf must surface as a scan error");
-        assert!(streamed.is_empty(), "container database must not be ingested");
+        assert!(
+            streamed.is_empty(),
+            "container database must not be ingested"
+        );
         assert!(format!("{scan_err:#}").contains("selected"));
         assert_eq!(
             scan_err

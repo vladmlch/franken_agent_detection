@@ -538,9 +538,11 @@ pub(super) fn scan_antigravity_with_exclusions(
         // Built over the whole root regardless of since_ts, so a stale parent's
         // descriptor still classifies a fresh child on an incremental scan.
         let (descriptors, index_complete) = subagent_descriptor_index(&root.path, excluded_paths);
-        for conversation_dir in
-            AntigravityConnector::conversation_dirs_checked(&root.path, excluded_paths, &mut failures)
-        {
+        for conversation_dir in AntigravityConnector::conversation_dirs_checked(
+            &root.path,
+            excluded_paths,
+            &mut failures,
+        ) {
             if path_is_excluded(&conversation_dir, excluded_paths) {
                 continue;
             }

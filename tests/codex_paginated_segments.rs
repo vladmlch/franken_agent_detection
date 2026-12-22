@@ -925,9 +925,15 @@ fn excluding_continuation_directory_excludes_the_whole_multi_day_thread() {
         let discovered = CodexConnector::new()
             .discover_source_files(&ctx_at(&root, None))
             .unwrap();
-        assert_eq!(discovered.len(), 1, "discovery agrees with scan: {discovered:?}");
+        assert_eq!(
+            discovered.len(),
+            1,
+            "discovery agrees with scan: {discovered:?}"
+        );
         assert!(
-            discovered[0].source_path.ends_with(format!("rollout-{TS0}-{OTHER}.jsonl")),
+            discovered[0]
+                .source_path
+                .ends_with(format!("rollout-{TS0}-{OTHER}.jsonl")),
             "unexpected discovered path: {:?}",
             discovered[0].source_path
         );
@@ -958,7 +964,10 @@ fn excluding_continuation_directory_excludes_the_whole_multi_day_thread() {
     );
     let excluded_day = fixture.sessions().join("2026/11/13");
     fixture.write(
-        &format!("2026/11/13/{}", continuation_name("2026-11-13T00-10-00", B1)),
+        &format!(
+            "2026/11/13/{}",
+            continuation_name("2026-11-13T00-10-00", B1)
+        ),
         &turn(
             &cwd,
             "2026-11-13T00:10:00Z",

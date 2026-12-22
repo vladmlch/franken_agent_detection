@@ -2,9 +2,7 @@
 
 use serde_json::Value;
 
-pub(super) fn extract_tool_call_fields(
-    call: &Value,
-) -> (String, Option<String>, Option<Value>) {
+pub(super) fn extract_tool_call_fields(call: &Value) -> (String, Option<String>, Option<Value>) {
     let name = [
         call.pointer("/function/name"),
         call.get("function_name"),
@@ -58,12 +56,19 @@ mod tests {
             {"tool_call_id":"nested","function":{"name":"read_file","arguments":"{\"path\":\"lib.rs\"}"}},
             {"id":"native","name":"run","arguments":{"command":"pwd"}}
         ]});
-        let message = super::super::message_from_chat_message(&value.to_string(), None, None).unwrap();
+        let message =
+            super::super::message_from_chat_message(&value.to_string(), None, None).unwrap();
         assert_eq!(message.invocations.len(), 2);
         assert_eq!(message.invocations[0].name, "read_file");
         assert_eq!(message.invocations[0].call_id.as_deref(), Some("nested"));
-        assert_eq!(message.invocations[0].arguments, Some(json!({"path":"lib.rs"})));
-        assert_eq!(message.invocations[1].arguments, Some(json!({"command":"pwd"})));
+        assert_eq!(
+            message.invocations[0].arguments,
+            Some(json!({"path":"lib.rs"}))
+        );
+        assert_eq!(
+            message.invocations[1].arguments,
+            Some(json!({"command":"pwd"}))
+        );
     }
 
     #[test]

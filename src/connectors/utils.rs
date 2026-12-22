@@ -184,6 +184,11 @@ pub(crate) fn read_capped_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>>
     capped::read_capped_bytes(path)
 }
 
+/// Wrap a streaming reader in the shared scan byte budget.
+pub(crate) fn capped_scan_reader<R: std::io::Read>(reader: R) -> capped::CappedReader<R> {
+    capped::CappedReader::new(reader, MAX_SCAN_FILE_BYTES)
+}
+
 /// Verify that an already-opened [`std::fs::File`] descriptor refers to a
 /// regular file, rejecting directories, FIFOs, sockets, and device nodes.
 pub(crate) fn ensure_regular_file_fd(file: &std::fs::File) -> std::io::Result<()> {

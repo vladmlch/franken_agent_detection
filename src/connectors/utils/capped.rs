@@ -5,6 +5,44 @@ use std::path::Path;
 
 use super::MAX_SCAN_FILE_BYTES;
 
+/// Counting reader wrapper that fails as soon as more than `limit` bytes are
+/// consumed. Unlike `read_capped_bytes`, this preserves streaming parsing for
+/// large newline-oriented formats while enforcing the same byte budget.
+pub(crate) struct CappedReader<R> {
+    inner: R,
+    limit: u64,
+    bytes_read: u64,
+}
+
+impl<R> CappedReader<R> {
+    pub(crate) const fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            limit,
+            bytes_read: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for CappedReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.bytes_read = self
+            .bytes_read
+            .checked_add(u64::try_from(read).unwrap_or(u64::MAX))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "read byte count overflow")
+            })?;
+        if self.bytes_read > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("source exceeds the {} byte scan cap", self.limit),
+            ));
+        }
+        Ok(read)
+    }
+}
+
 pub(super) fn read_capped(path: &Path) -> io::Result<Option<String>> {
     decode_utf8(read_capped_bytes(path)?)
 }
@@ -179,5 +217,25 @@ mod tests {
             assert!(read_capped(&link).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn capped_reader_streams_exact_limit_and_rejects_one_extra_byte() {
+        use std::io::Read as _;
+        for (input, limit, expect_error) in
+            [(b"abc".as_slice(), 3, false), (b"abcd".as_slice(), 3, true)]
+        {
+            let mut reader = CappedReader::new(input, limit);
+            let mut out = Vec::new();
+            let result = reader.read_to_end(&mut out);
+            if expect_error {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(error.to_string().contains("scan cap"));
+            } else {
+                assert_eq!(result.unwrap(), input.len());
+                assert_eq!(out, input);
+            }
+        }
     }
 }

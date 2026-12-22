@@ -25,8 +25,8 @@ use serde_json::Value;
 use super::jsonl::JsonlLines;
 use super::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
 use super::utils::{
-    dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded, read_capped,
-    unwrap_skill_invocations,
+    capped_scan_reader, dedupe_path_key, excluded_scan_paths_from_env, path_is_excluded,
+    read_capped, unwrap_skill_invocations,
 };
 use super::{
     Connector, file_modified_since, flatten_content, franken_detection_for_connector,
@@ -111,6 +111,14 @@ impl QwenConnector {
             roots.push(QwenSourceRoot {
                 root: scan_root.clone(),
                 include_legacy: false,
+            });
+        } else if super::checked_scan::explicit_root_has_io_failure(base) {
+            // An unreadable explicit root cannot prove its provider shape.
+            // Admit it so checked traversal records the retryable I/O failure
+            // rather than misreporting the root as merely unrelated.
+            roots.push(QwenSourceRoot {
+                root: scan_root.clone(),
+                include_legacy: true,
             });
         }
     }
@@ -258,7 +266,9 @@ impl QwenConnector {
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
         for source_root in Self::source_roots(ctx) {
             let root = source_root.root;
-            if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
+            if !failures.check_candidate_path_or_record_failure(&root.path)
+                || path_is_excluded(&root.path, &excluded_paths)
+            {
                 continue;
             }
             for session_path in Self::session_files(
@@ -356,7 +366,9 @@ impl Connector for QwenConnector {
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
         for source_root in Self::source_roots(ctx) {
             let root = source_root.root;
-            if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
+            if !failures.check_candidate_path_or_record_failure(&root.path)
+                || path_is_excluded(&root.path, &excluded_paths)
+            {
                 continue;
             }
 
@@ -976,8 +988,12 @@ fn parse_qwen_session(path: &Path) -> Result<Option<NormalizedConversation>> {
         .extension()
         .is_some_and(|extension| extension == "jsonl")
     {
-        let file = fs::File::open(path)?;
-        return parse_qwen_jsonl(BufReader::new(file), path);
+        let file = super::utils::open_regular_no_follow(path)
+            .with_context(|| format!("open qwen session {}", path.display()))?;
+        if file.metadata()?.len() > super::utils::MAX_SCAN_FILE_BYTES {
+            anyhow::bail!("qwen session {} exceeds the scan size cap", path.display());
+        }
+        return parse_qwen_jsonl(BufReader::new(capped_scan_reader(file)), path);
     }
     // Whole-session JSON loads into a full DOM; enforce the project's
     // 100MB scan cap (chatgpt policy).

@@ -206,6 +206,41 @@ impl ScanFailures {
         }
     }
 
+    /// Check whether a direct candidate path exists as any filesystem object,
+    /// recording the same dangling-symlink and stat failures as
+    /// [`Self::check_candidate_file_or_record_failure`]. Scan roots may be
+    /// either exact files or directories, so they need the existence check
+    /// without the regular-file filter.
+    #[allow(dead_code)]
+    pub fn check_candidate_path_or_record_failure(&mut self, path: &Path) -> bool {
+        match std::fs::metadata(path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(path) {
+                    Ok(_) => {
+                        self.record(path, anyhow::Error::new(error).context("dangling symlink"));
+                    }
+                    Err(lstat_error) if lstat_error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(lstat_error) => {
+                        self.record(
+                            path,
+                            anyhow::Error::new(lstat_error)
+                                .context("failed to inspect symlink metadata"),
+                        );
+                    }
+                }
+                false
+            }
+            Err(error) => {
+                self.record(
+                    path,
+                    anyhow::Error::new(error).context("failed to stat candidate path"),
+                );
+                false
+            }
+        }
+    }
+
     /// Check whether a direct candidate path is a regular file, recording a
     /// scan failure when `path` is a dangling symlink (`metadata` fails with
     /// `NotFound` while `symlink_metadata` succeeds) or fails to stat for any
@@ -301,6 +336,34 @@ pub fn read_dir_optional_entries_or_record_failure(
             failures.record(path, error);
             Vec::new()
         }
+    }
+}
+
+/// Whether an unrecognized explicit root exhibits an I/O failure that a scan
+/// must surface. Root recognition normally inspects content shape, but an
+/// unreadable directory cannot prove that shape; admitting it lets the checked
+/// walk/read_dir layer record the retryable error instead of silently treating
+/// the explicit root as unrelated. Plain absence is not an error.
+#[allow(dead_code)]
+pub fn explicit_root_has_io_failure(path: &Path) -> bool {
+    fn plain_absence(error: &std::io::Error) -> bool {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    }
+
+    let lstat = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => return !plain_absence(&error),
+    };
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => match std::fs::read_dir(path) {
+            Ok(mut entries) => entries.next().is_some_and(|entry| entry.is_err()),
+            Err(error) => !plain_absence(&error),
+        },
+        Ok(_) => false,
+        Err(error) => !plain_absence(&error) || lstat.file_type().is_symlink(),
     }
 }
 

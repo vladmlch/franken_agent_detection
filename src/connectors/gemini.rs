@@ -377,6 +377,10 @@ impl GeminiConnector {
                 .is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| e.path().join("chats").exists())))
     }
 
+    fn admitted_explicit_root(path: &Path) -> bool {
+        Self::looks_like_root(path) || super::checked_scan::explicit_root_has_io_failure(path)
+    }
+
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
         let mut roots: Vec<ScanRoot> = if ctx.use_default_detection() {
             if Self::looks_like_root(&ctx.data_dir) {
@@ -390,20 +394,20 @@ impl GeminiConnector {
             let mut explicit = Vec::new();
             for scan_root in &ctx.scan_roots {
                 if let Some(path) = scan_root.mirrored_store(&[".gemini", "tmp"])
-                    && Self::looks_like_root(&path)
+                    && Self::admitted_explicit_root(&path)
                 {
                     explicit.push(scan_root.with_path(path));
                 }
                 let candidate = scan_root.path.join(".gemini/tmp");
-                if Self::looks_like_root(&candidate) {
+                if Self::admitted_explicit_root(&candidate) {
                     explicit.push(scan_root.with_path(candidate));
                 }
-                if Self::looks_like_root(&scan_root.path) {
+                if Self::admitted_explicit_root(&scan_root.path) {
                     explicit.push(scan_root.clone());
                 }
                 if scan_root.path.file_name().is_some_and(|n| n == ".gemini") {
                     let candidate = scan_root.path.join("tmp");
-                    if Self::looks_like_root(&candidate) {
+                    if Self::admitted_explicit_root(&candidate) {
                         explicit.push(scan_root.with_path(candidate));
                     }
                 }
@@ -433,7 +437,9 @@ impl GeminiConnector {
         let mut out = Vec::new();
         let mut seen_file_identities = HashSet::new();
         for root in Self::source_roots(ctx) {
-            if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
+            if !failures.check_candidate_path_or_record_failure(&root.path)
+                || path_is_excluded(&root.path, &excluded_paths)
+            {
                 continue;
             }
             for file in Self::session_files_checked(&root.path, &excluded_paths, &mut failures) {
@@ -1102,7 +1108,9 @@ fn scan_gemini_with_hooks(
     let mut seen_file_identities = HashSet::new();
 
     for root in roots {
-        if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
+        if !failures.check_candidate_path_or_record_failure(&root.path)
+            || path_is_excluded(&root.path, &excluded_paths)
+        {
             continue;
         }
 

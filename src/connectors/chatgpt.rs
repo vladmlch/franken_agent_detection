@@ -319,7 +319,7 @@ impl ChatGptConnector {
     }
 
     fn append_explicit_roots(roots: &mut Vec<PathBuf>, base: &Path) {
-        if Self::looks_like_base(base) {
+        if Self::looks_like_base(base) || super::checked_scan::explicit_root_has_io_failure(base) {
             roots.push(base.to_path_buf());
         }
 
@@ -330,7 +330,9 @@ impl ChatGptConnector {
         ];
 
         for candidate in candidates {
-            if Self::looks_like_base(&candidate) {
+            if Self::looks_like_base(&candidate)
+                || super::checked_scan::explicit_root_has_io_failure(&candidate)
+            {
                 roots.push(candidate);
             }
         }
@@ -405,7 +407,9 @@ impl ChatGptConnector {
         let mut failures = super::checked_scan::ScanFailures::sources("ChatGPT discovery");
         let mut out = Vec::new();
         for root in Self::source_roots(ctx) {
-            if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
+            if !failures.check_candidate_path_or_record_failure(&root.path)
+                || path_is_excluded(&root.path, &excluded_paths)
+            {
                 continue;
             }
             let conv_dirs = Self::find_conversation_dirs(&root.path, &mut failures);
@@ -1049,7 +1053,9 @@ impl Connector for ChatGptConnector {
         let mut failures = super::checked_scan::ScanFailures::sources("ChatGPT");
 
         for root in roots {
-            if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
+            if !failures.check_candidate_path_or_record_failure(&root.path)
+                || path_is_excluded(&root.path, &excluded_paths)
+            {
                 continue;
             }
 

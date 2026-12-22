@@ -87,7 +87,7 @@ pub(super) fn qoder_title_database_for_path(path: &Path) -> Option<PathBuf> {
     feature = "devin",
     feature = "qoder-sqlite"
 ))]
-pub fn load_qoder_title_map_from_db(db_path: &Path) -> HashMap<String, String> {
+pub fn load_qoder_title_map_from_db(db_path: &Path) -> anyhow::Result<HashMap<String, String>> {
     use crate::connectors::sqlite_sync::{
         ConnectionExt, RowExt, open_read_only_with_snapshot_fallback, store_is_provably_empty,
     };
@@ -95,53 +95,62 @@ pub fn load_qoder_title_map_from_db(db_path: &Path) -> HashMap<String, String> {
     if !fs::symlink_metadata(db_path).is_ok_and(|meta| meta.file_type().is_file())
         || store_is_provably_empty(db_path)
     {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
 
-    let Ok(conn) = open_read_only_with_snapshot_fallback(db_path.to_string_lossy().as_ref()) else {
-        tracing::debug!(
-            db = %db_path.display(),
-            "qoder could not open Electron main.sqlite title store"
-        );
-        return HashMap::new();
-    };
+    let conn = open_read_only_with_snapshot_fallback(db_path.to_string_lossy().as_ref()).map_err(
+        |error| {
+            anyhow::Error::new(error)
+                .context(format!("open qoder title store {}", db_path.display()))
+        },
+    )?;
     for pragma in [
         "PRAGMA busy_timeout = 2000;",
         "PRAGMA query_only = ON;",
         "PRAGMA trusted_schema = OFF;",
     ] {
-        if let Err(err) = conn.execute(pragma) {
-            tracing::debug!(db = %db_path.display(), %err, "qoder title store pragma failed");
-        }
+        conn.execute(pragma).map_err(|error| {
+            anyhow::Error::new(error).context(format!(
+                "apply qoder title store pragma in {}",
+                db_path.display()
+            ))
+        })?;
     }
 
-    let is_table = conn
-        .query_row_map(
+    let schema_rows = conn
+        .query_map_collect(
             "SELECT type FROM sqlite_master WHERE name = 'chat_sessions'",
             &[],
             |row| row.get_typed::<Option<String>>(0),
         )
-        .ok()
+        .map_err(|error| {
+            anyhow::Error::new(error).context(format!(
+                "query qoder title store schema in {}",
+                db_path.display()
+            ))
+        })?;
+    let is_table = schema_rows
+        .into_iter()
+        .next()
         .flatten()
         .is_some_and(|kind| kind == "table");
     if !is_table {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
 
-    let Ok(rows) =
-        conn.query_map_collect("SELECT session_id, title FROM chat_sessions", &[], |row| {
+    let rows = conn
+        .query_map_collect("SELECT session_id, title FROM chat_sessions", &[], |row| {
             Ok((
                 row.get_typed::<Option<String>>(0)?,
                 row.get_typed::<Option<String>>(1)?,
             ))
         })
-    else {
-        tracing::debug!(
-            db = %db_path.display(),
-            "qoder could not query chat_sessions from main.sqlite"
-        );
-        return HashMap::new();
-    };
+        .map_err(|error| {
+            anyhow::Error::new(error).context(format!(
+                "query qoder chat_sessions titles in {}",
+                db_path.display()
+            ))
+        })?;
 
     let mut titles = HashMap::new();
     for (session_id, title) in rows {
@@ -153,7 +162,7 @@ pub fn load_qoder_title_map_from_db(db_path: &Path) -> HashMap<String, String> {
         };
         titles.insert(session_id, title);
     }
-    titles
+    Ok(titles)
 }
 
 #[cfg(not(any(
@@ -162,6 +171,7 @@ pub fn load_qoder_title_map_from_db(db_path: &Path) -> HashMap<String, String> {
     feature = "devin",
     feature = "qoder-sqlite"
 )))]
-pub fn load_qoder_title_map_from_db(_db_path: &Path) -> HashMap<String, String> {
-    HashMap::new()
+#[allow(clippy::unnecessary_wraps)]
+pub fn load_qoder_title_map_from_db(_db_path: &Path) -> anyhow::Result<HashMap<String, String>> {
+    Ok(HashMap::new())
 }

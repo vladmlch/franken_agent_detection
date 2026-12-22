@@ -283,7 +283,7 @@ impl QwenConnector {
                 if !seen_files.insert(qwen_source_key(&session_path)) {
                     continue;
                 }
-                if !qwen_source_modified_since(&session_path, ctx.since_ts) {
+                if !qwen_source_modified_since(&session_path, ctx.since_ts, &excluded_paths) {
                     continue;
                 }
                 out.push(
@@ -385,12 +385,12 @@ impl Connector for QwenConnector {
                     continue;
                 }
 
-                if !qwen_source_modified_since(&session_path, ctx.since_ts) {
+                if !qwen_source_modified_since(&session_path, ctx.since_ts, &excluded_paths) {
                     continue;
                 }
                 ctx.tick();
 
-                match parse_qwen_session(&session_path) {
+                match parse_qwen_session_with_exclusions(&session_path, &excluded_paths) {
                     Ok(Some(mut conv)) => {
                         root.apply_workspace_rewrite(&mut conv);
                         on_conversation(conv)?;
@@ -420,10 +420,17 @@ fn subagent_metadata_path(path: &Path) -> Option<PathBuf> {
     QwenConnector::is_subagent_session_file(path).then(|| path.with_extension("meta.json"))
 }
 
-fn qwen_source_modified_since(path: &Path, since_ts: Option<i64>) -> bool {
+fn qwen_source_modified_since(
+    path: &Path,
+    since_ts: Option<i64>,
+    excluded_paths: &[PathBuf],
+) -> bool {
     file_modified_since(path, since_ts)
-        || subagent_metadata_path(path)
-            .is_some_and(|metadata| metadata.is_file() && file_modified_since(&metadata, since_ts))
+        || subagent_metadata_path(path).is_some_and(|metadata| {
+            !path_is_excluded(&metadata, excluded_paths)
+                && metadata.is_file()
+                && file_modified_since(&metadata, since_ts)
+        })
 }
 
 fn qwen_source_key(path: &Path) -> PathBuf {
@@ -654,7 +661,16 @@ fn read_qwen_jsonl(reader: impl BufRead, subagent_path: Option<&Path>) -> Result
     Ok(history)
 }
 
+#[cfg(test)]
 fn parse_qwen_jsonl(reader: impl BufRead, path: &Path) -> Result<Option<NormalizedConversation>> {
+    parse_qwen_jsonl_with_exclusions(reader, path, &[])
+}
+
+fn parse_qwen_jsonl_with_exclusions(
+    reader: impl BufRead,
+    path: &Path,
+    excluded_paths: &[PathBuf],
+) -> Result<Option<NormalizedConversation>> {
     let QwenHistory {
         records,
         leaf,
@@ -729,7 +745,7 @@ fn parse_qwen_jsonl(reader: impl BufRead, path: &Path) -> Result<Option<Normaliz
         messages,
     };
     if let Some(agent_id) = agent_id {
-        annotate_qwen_subagent(&mut conversation, &agent_id)?;
+        annotate_qwen_subagent(&mut conversation, &agent_id, excluded_paths)?;
     }
     Ok(Some(conversation))
 }
@@ -806,7 +822,11 @@ fn subagent_metadata_text<'a>(metadata: &'a Value, key: &str) -> Option<&'a str>
         .filter(|text| !text.trim().is_empty() && text.len() <= 4096)
 }
 
-fn annotate_qwen_subagent(conversation: &mut NormalizedConversation, agent_id: &str) -> Result<()> {
+fn annotate_qwen_subagent(
+    conversation: &mut NormalizedConversation,
+    agent_id: &str,
+    excluded_paths: &[PathBuf],
+) -> Result<()> {
     let parent_id = conversation
         .external_id
         .as_deref()
@@ -823,6 +843,10 @@ fn annotate_qwen_subagent(conversation: &mut NormalizedConversation, agent_id: &
     conversation.metadata["is_sidechain"] = true.into();
 
     let metadata_path = conversation.source_path.with_extension("meta.json");
+    if path_is_excluded(&metadata_path, excluded_paths) {
+        conversation.external_id = Some(external_id);
+        return Ok(());
+    }
     match read_subagent_metadata(&metadata_path) {
         Ok(Some(metadata))
             if metadata["agentId"] == agent_id && metadata["parentSessionId"] == parent_id =>
@@ -983,7 +1007,11 @@ fn normalize_qwen_record(record: Value) -> Option<NormalizedMessage> {
 }
 
 /// Parse a Qwen session file into a `NormalizedConversation`.
-fn parse_qwen_session(path: &Path) -> Result<Option<NormalizedConversation>> {
+#[allow(clippy::too_many_lines)]
+fn parse_qwen_session_with_exclusions(
+    path: &Path,
+    excluded_paths: &[PathBuf],
+) -> Result<Option<NormalizedConversation>> {
     if path
         .extension()
         .is_some_and(|extension| extension == "jsonl")
@@ -993,7 +1021,11 @@ fn parse_qwen_session(path: &Path) -> Result<Option<NormalizedConversation>> {
         if file.metadata()?.len() > super::utils::MAX_SCAN_FILE_BYTES {
             anyhow::bail!("qwen session {} exceeds the scan size cap", path.display());
         }
-        return parse_qwen_jsonl(BufReader::new(capped_scan_reader(file)), path);
+        return parse_qwen_jsonl_with_exclusions(
+            BufReader::new(capped_scan_reader(file)),
+            path,
+            excluded_paths,
+        );
     }
     // Whole-session JSON loads into a full DOM; enforce the project's
     // 100MB scan cap (chatgpt policy).
@@ -1076,7 +1108,7 @@ fn parse_qwen_session(path: &Path) -> Result<Option<NormalizedConversation>> {
 
     // Try to infer workspace from the directory structure
     // Pattern: ~/.qwen/tmp/<project-hash>/chats/session-*.json
-    let workspace = infer_workspace(path);
+    let workspace = infer_workspace(path, excluded_paths);
 
     let title = messages.iter().find(|m| m.role == "user").map(|m| {
         m.content
@@ -1109,13 +1141,16 @@ fn parse_qwen_session(path: &Path) -> Result<Option<NormalizedConversation>> {
 
 /// Try to infer workspace from the session path or nearby files.
 /// Path pattern: `~/.qwen/tmp/<project-hash>/chats/session-*.json`
-fn infer_workspace(path: &Path) -> Option<PathBuf> {
+fn infer_workspace(path: &Path, excluded_paths: &[PathBuf]) -> Option<PathBuf> {
     // Go up to the project-hash directory (parent of "chats")
     let chats_dir = path.parent()?;
     let project_dir = chats_dir.parent()?;
 
     // Check for a config/workspace file in the project directory
     let config_path = project_dir.join("config.json");
+    if path_is_excluded(&config_path, excluded_paths) {
+        return None;
+    }
     if let Ok(Some(content)) = read_capped(&config_path) {
         if let Ok(val) = serde_json::from_str::<Value>(content.trim_start_matches('\u{feff}')) {
             for key in &["workspace", "projectPath", "cwd", "path"] {
@@ -1484,6 +1519,103 @@ mod tests {
             convs[0].workspace,
             Some(PathBuf::from("/home/user/my-project"))
         );
+    }
+
+    #[test]
+    fn excluded_config_is_not_read_for_workspace_inference() {
+        let dir = TempDir::new().unwrap();
+        let storage = create_qwen_storage(&dir);
+        let project_dir = storage.join("proj-excluded-config");
+        let chats_dir = project_dir.join("chats");
+        fs::create_dir_all(&chats_dir).unwrap();
+        let session = chats_dir.join("session-excluded-config.json");
+        fs::write(&session, "{}").unwrap();
+        let config = project_dir.join("config.json");
+        fs::write(&config, r#"{"workspace":"/excluded/workspace"}"#).unwrap();
+
+        assert_eq!(
+            infer_workspace(&session, &[]),
+            Some(PathBuf::from("/excluded/workspace"))
+        );
+        assert_eq!(
+            infer_workspace(&session, std::slice::from_ref(&config)),
+            None
+        );
+        assert_eq!(infer_workspace(&session, &[project_dir]), None);
+    }
+
+    #[test]
+    fn excluded_subagent_metadata_is_not_read_or_used_for_freshness() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let dir = TempDir::new().unwrap();
+        let transcript = dir.path().join(
+            ".qwen/projects/project/subagents/47c09e1e-9b87-401c-bdeb-6c357ab925f9/agent-explore-1.jsonl",
+        );
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(&transcript, "").unwrap();
+        let metadata_path = transcript.with_extension("meta.json");
+        fs::write(
+            &metadata_path,
+            r#"{
+                "agentId":"explore-1",
+                "parentSessionId":"47c09e1e-9b87-401c-bdeb-6c357ab925f9",
+                "description":"excluded title",
+                "model":"excluded-model"
+            }"#,
+        )
+        .unwrap();
+
+        let mut conversation = NormalizedConversation {
+            agent_slug: "qwen".into(),
+            external_id: Some("47c09e1e-9b87-401c-bdeb-6c357ab925f9".into()),
+            title: None,
+            workspace: None,
+            source_path: transcript.clone(),
+            started_at: None,
+            ended_at: None,
+            metadata: serde_json::json!({}),
+            messages: Vec::new(),
+        };
+        annotate_qwen_subagent(
+            &mut conversation,
+            "explore-1",
+            std::slice::from_ref(&metadata_path),
+        )
+        .unwrap();
+        assert_eq!(conversation.title, None);
+        assert!(conversation.metadata.get("model").is_none());
+        assert!(conversation.metadata.get("description").is_none());
+
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(10);
+        fs::File::open(&transcript)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        fs::File::open(&metadata_path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(now))
+            .unwrap();
+        let since_ms = i64::try_from(
+            now.checked_sub(Duration::from_secs(5))
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        assert!(qwen_source_modified_since(&transcript, Some(since_ms), &[]));
+        assert!(!qwen_source_modified_since(
+            &transcript,
+            Some(since_ms),
+            std::slice::from_ref(&metadata_path)
+        ));
+        assert!(!qwen_source_modified_since(
+            &transcript,
+            Some(since_ms),
+            &[metadata_path.parent().unwrap().to_path_buf()]
+        ));
     }
 
     #[test]

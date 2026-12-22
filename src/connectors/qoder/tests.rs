@@ -280,12 +280,24 @@ fn main_session_files_never_returns_subagent_files_while_discover_includes_both(
     let dir = TempDir::new().unwrap();
     let ctx = ScanContext::with_roots(dir.path().to_path_buf(), vec![ScanRoot::local(root)], None);
     let discovered = QoderConnector::new().discover_source_files(&ctx).unwrap();
-    assert_eq!(discovered.len(), 2);
+    assert_eq!(discovered.len(), 4);
     assert!(
         discovered
             .iter()
             .any(|d| QoderConnector::is_subagent_transcript_path(&d.source_path)),
         "discover_source_files should include subagent transcript"
+    );
+    assert!(
+        discovered.iter().any(|d| d
+            .source_path
+            .ends_with("agent-ageneral-purpose-0001.meta.json")),
+        "discover_source_files should include the exact subagent metadata sidecar"
+    );
+    assert!(
+        discovered
+            .iter()
+            .any(|d| d.source_path.ends_with("task-a0001.json")),
+        "discover_source_files should include subagent task sidecars"
     );
 }
 
@@ -700,7 +712,7 @@ fn main_sqlite_title_store_precedence_and_hermeticity() {
         .unwrap();
     }
 
-    let loaded = load_qoder_title_map_from_db(&db_path);
+    let loaded = load_qoder_title_map_from_db(&db_path).unwrap();
     assert_eq!(
         loaded.get(sid_db_wins).map(String::as_str),
         Some("From database")
@@ -711,7 +723,7 @@ fn main_sqlite_title_store_precedence_and_hermeticity() {
     // Corrupt DB and DB missing chat_sessions table return empty map gracefully.
     let corrupt_db = dir.path().join("corrupt.sqlite");
     fs::write(&corrupt_db, "not sqlite").unwrap();
-    assert!(load_qoder_title_map_from_db(&corrupt_db).is_empty());
+    assert!(load_qoder_title_map_from_db(&corrupt_db).is_err());
 
     let empty_schema_db = dir.path().join("other-table.sqlite");
     {
@@ -719,13 +731,17 @@ fn main_sqlite_title_store_precedence_and_hermeticity() {
         conn.execute_batch("CREATE TABLE unrelated (id TEXT);")
             .unwrap();
     }
-    assert!(load_qoder_title_map_from_db(&empty_schema_db).is_empty());
+    assert!(
+        load_qoder_title_map_from_db(&empty_schema_db)
+            .unwrap()
+            .is_empty()
+    );
 
     #[cfg(unix)]
     {
         let linked_db = dir.path().join("linked-main.sqlite");
         std::os::unix::fs::symlink(&db_path, &linked_db).unwrap();
-        assert!(load_qoder_title_map_from_db(&linked_db).is_empty());
+        assert!(load_qoder_title_map_from_db(&linked_db).unwrap().is_empty());
     }
 
     // End-to-end scan through title resolver enforcing exact precedence:
@@ -1357,4 +1373,250 @@ fn discover_sources_emits_shared_title_database_only_once() {
         1,
         "shared main.sqlite-wal must be emitted once across 3 transcripts"
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn subagent_meta_and_task_sidecars_honor_exclusions_and_join_completion_inventory() {
+    let temp = TempDir::new().unwrap();
+    let session_id = "parent-session-1";
+    let subagents = temp
+        .path()
+        .join("projects/project")
+        .join(session_id)
+        .join("subagents");
+    fs::create_dir_all(&subagents).unwrap();
+    let transcript = subagents.join("agent-worker-1.jsonl");
+    fs::write(
+        &transcript,
+        r#"{"type":"user","uuid":"u1","parentUuid":null,"timestamp":"2026-11-15T10:00:00Z","message":{"role":"user","content":"Inspect dependency policy"}}"#,
+    )
+    .unwrap();
+    let meta = subagents.join("agent-worker-1.meta.json");
+    fs::write(
+        &meta,
+        r#"{"agentType":"explore","description":"metadata description","toolUseId":"call-1"}"#,
+    )
+    .unwrap();
+    let task = subagents.join("task-1.json");
+    fs::write(
+        &task,
+        r#"{"agentId":"worker-1","parentToolUseId":"call-1","description":"task description","resolvedModel":"task-model"}"#,
+    )
+    .unwrap();
+
+    let ctx = ScanContext::with_roots(
+        temp.path().join("state"),
+        vec![ScanRoot::local(temp.path().join("projects"))],
+        None,
+    );
+    let mut completions = Vec::new();
+    let mut on_complete = |completion: &SourceCompletion| {
+        completions.push(completion.clone());
+        Ok(())
+    };
+    let mut conversations = Vec::new();
+    scan_qoder_with_title_resolver(
+        &ctx,
+        &[],
+        &mut SourceScanHooks {
+            should_scan_source: None,
+            on_source_complete: Some(&mut on_complete),
+        },
+        &|_| None,
+        &mut |conversation| {
+            conversations.push(conversation);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(
+        conversations[0].metadata["description"],
+        "metadata description"
+    );
+    assert_eq!(conversations[0].metadata["model"], "task-model");
+    assert!(
+        completions[0]
+            .required_sidecars
+            .iter()
+            .any(|source| source.source_path == meta)
+    );
+    assert!(
+        completions[0]
+            .required_sidecars
+            .iter()
+            .any(|source| source.source_path == task)
+    );
+
+    let discovered = QoderConnector::discover_sources_with_title_resolver(&ctx, &|_| None).unwrap();
+    assert!(discovered.iter().any(|source| source.source_path == meta));
+    assert!(discovered.iter().any(|source| source.source_path == task));
+
+    let excluded = vec![meta.clone(), task.clone()];
+    let excluded_inventory = QoderConnector::discover_sources_with_title_resolver_and_exclusions(
+        &ctx,
+        &|_| None,
+        &excluded,
+    )
+    .unwrap();
+    assert!(
+        !excluded_inventory
+            .iter()
+            .any(|source| source.source_path == meta || source.source_path == task),
+        "excluded subagent sidecars must not be admitted to dependency inventory"
+    );
+    let mut excluded_conversations = Vec::new();
+    scan_qoder_with_title_resolver(
+        &ctx,
+        &excluded,
+        &mut SourceScanHooks::default(),
+        &|_| None,
+        &mut |conversation| {
+            excluded_conversations.push(conversation);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(excluded_conversations.len(), 1);
+    assert!(
+        excluded_conversations[0]
+            .metadata
+            .get("description")
+            .is_none()
+    );
+    assert_eq!(
+        excluded_conversations[0].metadata["model"],
+        serde_json::Value::Null
+    );
+}
+
+#[test]
+fn subagent_metadata_freshness_honors_exclusions() {
+    let temp = TempDir::new().unwrap();
+    let session_id = "parent-session-fresh";
+    let subagents = temp
+        .path()
+        .join("projects/project")
+        .join(session_id)
+        .join("subagents");
+    fs::create_dir_all(&subagents).unwrap();
+    let transcript = subagents.join("agent-worker-fresh.jsonl");
+    fs::write(
+        &transcript,
+        r#"{"type":"user","uuid":"u1","parentUuid":null,"timestamp":"2026-11-15T10:00:00Z","message":{"role":"user","content":"Freshness prompt"}}"#,
+    )
+    .unwrap();
+    let meta = subagents.join("agent-worker-fresh.meta.json");
+    fs::write(&meta, r#"{"agentType":"explore"}"#).unwrap();
+
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&transcript)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&meta)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_760_000_000))
+        .unwrap();
+    let ctx = ScanContext::with_roots(
+        temp.path().join("state"),
+        vec![ScanRoot::local(temp.path().join("projects"))],
+        Some(1_750_000_000_000),
+    );
+
+    let mut conversations = Vec::new();
+    scan_qoder_with_title_resolver(
+        &ctx,
+        &[],
+        &mut SourceScanHooks::default(),
+        &|_| None,
+        &mut |conversation| {
+            conversations.push(conversation);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        conversations.len(),
+        1,
+        "a modified unexcluded subagent metadata sidecar must refresh the transcript"
+    );
+
+    let mut excluded_conversations = Vec::new();
+    scan_qoder_with_title_resolver(
+        &ctx,
+        std::slice::from_ref(&meta),
+        &mut SourceScanHooks::default(),
+        &|_| None,
+        &mut |conversation| {
+            excluded_conversations.push(conversation);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(
+        excluded_conversations.is_empty(),
+        "an excluded metadata sidecar must not drive freshness or be read"
+    );
+}
+
+#[cfg(any(
+    feature = "cursor",
+    feature = "opencode",
+    feature = "devin",
+    feature = "qoder-sqlite"
+))]
+#[test]
+fn corrupt_title_store_preserves_sibling_sessions_but_fails_the_scan() {
+    let temp = TempDir::new().unwrap();
+    let projects = temp.path().join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    for id in ["session-one", "session-two"] {
+        fs::write(
+            projects.join(format!("{id}.jsonl")),
+            r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"Prompt"}}"#,
+        )
+        .unwrap();
+    }
+    let corrupt_db = temp.path().join("main.sqlite");
+    fs::write(&corrupt_db, b"not a sqlite database").unwrap();
+    let ctx = ScanContext::with_roots(
+        temp.path().join("state"),
+        vec![ScanRoot::local(projects)],
+        None,
+    );
+    let resolve = |_: &Path| Some(corrupt_db.clone());
+
+    let inventory = QoderConnector::discover_sources_with_title_resolver(&ctx, &resolve).unwrap();
+    assert!(
+        inventory
+            .iter()
+            .any(|source| source.source_path == corrupt_db),
+        "the title database must be declared even when corrupt so mirrors preserve retry evidence"
+    );
+
+    let mut conversations = Vec::new();
+    let error = scan_qoder_with_title_resolver(
+        &ctx,
+        &[],
+        &mut SourceScanHooks::default(),
+        &resolve,
+        &mut |conversation| {
+            conversations.push(conversation);
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        conversations.len(),
+        2,
+        "healthy sibling transcripts must still emit before the aggregate failure"
+    );
+    let rendered = format!("{error:#}");
+    assert!(rendered.contains("Qoder scan incomplete"), "{rendered}");
+    assert!(rendered.contains("main.sqlite"), "{rendered}");
 }

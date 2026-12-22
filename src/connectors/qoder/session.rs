@@ -9,7 +9,7 @@ use super::QoderConnector;
 use crate::connectors::claude_code::ParsedClaudeFile;
 use crate::connectors::file_modified_since;
 use crate::connectors::jsonl::JsonlLines;
-use crate::connectors::utils::read_capped;
+use crate::connectors::utils::{path_is_excluded, read_capped};
 use crate::types::{NormalizedMessage, reindex_messages};
 
 pub(super) fn session_sidecar_path(transcript_path: &Path) -> Option<PathBuf> {
@@ -311,6 +311,7 @@ fn non_empty_json_field(val: &serde_json::Value, key: &str) -> Option<String> {
 fn load_task_sidecars(
     subagents_dir: &Path,
     failures: &mut crate::connectors::checked_scan::ScanFailures,
+    excluded_paths: &[PathBuf],
 ) -> TaskSidecarIndex {
     let mut index = TaskSidecarIndex::default();
     let entries = crate::connectors::checked_scan::read_dir_optional_entries_or_record_failure(
@@ -329,7 +330,7 @@ fn load_task_sidecars(
                 .extension()
                 .and_then(|s| s.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-            path.is_file() && name_ok && ext_ok
+            name_ok && ext_ok && !path_is_excluded(path, excluded_paths) && path.is_file()
         })
         .collect();
     paths.sort();
@@ -361,6 +362,7 @@ pub(super) fn subagent_metadata_and_external_id(
     model: Option<&str>,
     task_cache: &mut HashMap<PathBuf, TaskSidecarIndex>,
     traversal_failures: &mut crate::connectors::checked_scan::ScanFailures,
+    excluded_paths: &[PathBuf],
 ) -> (Option<String>, serde_json::Value) {
     let subagents_dir = path.parent();
     let parent_id = subagents_dir
@@ -381,7 +383,14 @@ pub(super) fn subagent_metadata_and_external_id(
     };
 
     let meta_val = match (subagents_dir, stem) {
-        (Some(dir), Some(st)) => parse_json_file_value(&dir.join(format!("{st}.meta.json"))),
+        (Some(dir), Some(st)) => {
+            let meta_path = dir.join(format!("{st}.meta.json"));
+            if path_is_excluded(&meta_path, excluded_paths) {
+                None
+            } else {
+                parse_json_file_value(&meta_path)
+            }
+        }
         _ => None,
     };
     let meta_agent_type = meta_val
@@ -397,7 +406,7 @@ pub(super) fn subagent_metadata_and_external_id(
     let task = subagents_dir.and_then(|dir| {
         let index = task_cache
             .entry(dir.to_path_buf())
-            .or_insert_with(|| load_task_sidecars(dir, traversal_failures));
+            .or_insert_with(|| load_task_sidecars(dir, traversal_failures, excluded_paths));
         meta_tool_use_id
             .as_deref()
             .and_then(|id| index.by_parent_tool_use_id.get(id))

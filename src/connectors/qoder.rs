@@ -347,9 +347,20 @@ impl QoderConnector {
         ctx: &ScanContext,
         resolve_title_db: &dyn Fn(&Path) -> Option<PathBuf>,
     ) -> Result<Vec<DiscoveredSourceFile>> {
-        let excluded_paths = excluded_scan_paths_from_env()?;
+        Self::discover_sources_with_title_resolver_and_exclusions(
+            ctx,
+            resolve_title_db,
+            &excluded_scan_paths_from_env()?,
+        )
+    }
+
+    fn discover_sources_with_title_resolver_and_exclusions(
+        ctx: &ScanContext,
+        resolve_title_db: &dyn Fn(&Path) -> Option<PathBuf>,
+        excluded_paths: &[PathBuf],
+    ) -> Result<Vec<DiscoveredSourceFile>> {
         let mut seen_files = HashSet::new();
-        let mut seen_title_files = HashSet::new();
+        let mut seen_dependency_files = HashSet::new();
         let mut out = Vec::new();
         let mut failures =
             crate::connectors::checked_scan::ScanFailures::sources("Qoder discovery");
@@ -358,7 +369,7 @@ impl QoderConnector {
                 continue;
             }
             for path in Self::all_session_files(&root.path, &mut failures) {
-                if path_is_excluded(&path, &excluded_paths) {
+                if path_is_excluded(&path, excluded_paths) {
                     tracing::debug!(
                         path = %path.display(),
                         "qoder skipping excluded session source"
@@ -372,7 +383,7 @@ impl QoderConnector {
                 let sidecar = (!is_subagent)
                     .then(|| session_sidecar_path(&path))
                     .flatten()
-                    .filter(|sidecar| !path_is_excluded(sidecar, &excluded_paths));
+                    .filter(|sidecar| !path_is_excluded(sidecar, excluded_paths));
                 let title_sources = if is_subagent {
                     Vec::new()
                 } else {
@@ -380,12 +391,18 @@ impl QoderConnector {
                         ctx,
                         &root,
                         &path,
-                        &excluded_paths,
+                        excluded_paths,
                         resolve_title_db,
                     )
                 };
+                let subagent_sources = if is_subagent {
+                    dependencies::subagent_sources(&root, &path, excluded_paths, &mut failures)
+                } else {
+                    Vec::new()
+                };
                 if !source_modified_since(&path, sidecar.as_deref(), ctx.since_ts)
                     && !dependencies::modified_since(&title_sources, ctx.since_ts)
+                    && !dependencies::modified_since(&subagent_sources, ctx.since_ts)
                 {
                     continue;
                 }
@@ -401,7 +418,7 @@ impl QoderConnector {
                 );
                 if let Some(sidecar_path) = sidecar
                     && sidecar_path.is_file()
-                    && !path_is_excluded(&sidecar_path, &excluded_paths)
+                    && !path_is_excluded(&sidecar_path, excluded_paths)
                 {
                     out.push(
                         DiscoveredSourceFile::new(
@@ -414,9 +431,11 @@ impl QoderConnector {
                         .with_fs_metadata(),
                     );
                 }
-                for title_source in dependencies::existing_sources(title_sources) {
-                    if seen_title_files.insert(dedupe_path_key(&title_source.source_path)) {
-                        out.push(title_source);
+                for dependency in dependencies::existing_sources(title_sources)
+                    .chain(dependencies::existing_sources(subagent_sources))
+                {
+                    if seen_dependency_files.insert(dedupe_path_key(&dependency.source_path)) {
+                        out.push(dependency);
                     }
                 }
             }
@@ -488,8 +507,19 @@ fn scan_qoder_with_title_resolver(
                     resolve_title_db,
                 )
             };
+            let subagent_sources = if is_subagent {
+                dependencies::subagent_sources(
+                    &root,
+                    &path,
+                    excluded_paths,
+                    &mut traversal_failures,
+                )
+            } else {
+                Vec::new()
+            };
             if !source_modified_since(&path, sidecar.as_deref(), ctx.since_ts)
                 && !dependencies::modified_since(&title_sources, ctx.since_ts)
+                && !dependencies::modified_since(&subagent_sources, ctx.since_ts)
             {
                 continue;
             }
@@ -564,6 +594,7 @@ fn scan_qoder_with_title_resolver(
                     filtered.model.as_deref(),
                     &mut task_cache,
                     &mut traversal_failures,
+                    excluded_paths,
                 );
                 let title = resolve_qoder_title(
                     None,
@@ -590,10 +621,14 @@ fn scan_qoder_with_title_resolver(
                             dependencies::changed(observed, &title_sources)
                         });
                         if stale {
-                            title_db_cache.insert(
-                                db_path.clone(),
-                                (title_sources.clone(), load_qoder_title_map_from_db(db_path)),
-                            );
+                            let titles = match load_qoder_title_map_from_db(db_path) {
+                                Ok(titles) => titles,
+                                Err(error) => {
+                                    traversal_failures.record(db_path, error);
+                                    HashMap::new()
+                                }
+                            };
+                            title_db_cache.insert(db_path.clone(), (title_sources.clone(), titles));
                         }
                         title_db_cache
                             .get(db_path)
@@ -656,7 +691,18 @@ fn scan_qoder_with_title_resolver(
                     resolve_title_db,
                 )
             };
+            let current_subagent_sources = if is_subagent {
+                dependencies::subagent_sources(
+                    &root,
+                    &path,
+                    excluded_paths,
+                    &mut traversal_failures,
+                )
+            } else {
+                Vec::new()
+            };
             let changed = dependencies::changed(&title_sources, &current_title_sources)
+                || dependencies::changed(&subagent_sources, &current_subagent_sources)
                 || discovered.fs_metadata_changed()
                 || sidecar_discovered
                     .as_ref()
@@ -672,6 +718,7 @@ fn scan_qoder_with_title_resolver(
                     required_sidecars: sidecar_discovered
                         .into_iter()
                         .chain(title_sources)
+                        .chain(subagent_sources)
                         .collect(),
                     conversations_emitted: 1,
                 })?;

@@ -18,6 +18,10 @@ jobs:
     name: Codex exclusions (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    env:
+      # The checkout pins a nightly reference toolchain; these lanes are
+      # intentionally floating-stable MSRV/feature-slice coverage.
+      RUSTUP_TOOLCHAIN: stable
     strategy:
       fail-fast: false
       matrix:

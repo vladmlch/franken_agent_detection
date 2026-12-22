@@ -53,6 +53,9 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-08-31
+          components: rustfmt, clippy
 
       - name: Validate tag matches Cargo.toml version
         shell: bash
@@ -94,6 +97,9 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-08-31
+          components: rustfmt, clippy
 
       - name: Publish
         shell: bash

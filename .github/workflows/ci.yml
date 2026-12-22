@@ -25,9 +25,15 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-08-31
+          components: rustfmt, clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+
+      - name: Validate workflow and toolchain contracts offline
+        run: python3 .github/scripts/validate_workflows.py
 
       - name: Format
         run: cargo fmt --all --check

@@ -73,6 +73,17 @@ window is since `v0.3.11` (2026-11-03).
 
 ### Changed
 
+- **Aligned current README, toolchain configuration, and CI with the trimmed connector manifest:**
+  rewrote the README's current API examples, ten-agent detection registry, feature matrix, storage
+  coverage, and MSRV guidance so they match `Cargo.toml`/`src/lib.rs` rather than the historical
+  34-connector feature surface; removed the nightly-only `-Z threads=4` rustflags from
+  `.cargo/config.toml`; made the three stable regression lanes explicitly override the repository's
+  pinned reference toolchain with `RUSTUP_TOOLCHAIN=stable`; pinned `ci.yml` and `release.yml` to
+  the same `nightly-2026-08-31` reference toolchain declared in `rust-toolchain.toml`; made
+  channel-specific unknown clippy lint names non-fatal so floating stable lanes remain clean while
+  the pinned reference toolchain keeps its newer lint coverage; and added the standard-library-only
+  `.github/scripts/validate_workflows.py` offline contract check to CI.
+
 - **Migrated SQLite connectors from `frankensqlite`/`asupersync` to bundled `rusqlite` (`=0.40.2`):**
   replaced `frankensqlite`, `asupersync`, `[profile.dev.package."*"]` `opt-level = 1`, and the
   20 `[patch.crates-io]` `fsqlite*` entries in `Cargo.toml` with

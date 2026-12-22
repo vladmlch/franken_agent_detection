@@ -108,6 +108,10 @@ serial_test = "4"
 
 [lints.rust]
 unsafe_code = "forbid"
+# The pinned reference toolchain and floating stable lanes do not yet know
+# the same newly added clippy lint names. Unknown lint names are therefore
+# non-fatal by design; concrete enabled lints still run wherever available.
+unknown_lints = "allow"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

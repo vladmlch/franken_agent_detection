@@ -254,7 +254,10 @@ impl ChatGptConnector {
     }
 
     /// Find conversation directories (both encrypted and unencrypted)
-    fn find_conversation_dirs(base: &PathBuf) -> Vec<(PathBuf, bool)> {
+    fn find_conversation_dirs(
+        base: &Path,
+        failures: &mut super::checked_scan::ScanFailures,
+    ) -> Vec<(PathBuf, bool)> {
         let mut dirs = Vec::new();
 
         if !base.exists() {
@@ -267,12 +270,12 @@ impl ChatGptConnector {
             && name.starts_with("conversations-")
         {
             let is_encrypted = name.contains("-v2-") || name.contains("-v3-");
-            dirs.push((base.clone(), is_encrypted));
+            dirs.push((base.to_path_buf(), is_encrypted));
             return dirs;
         }
 
         // 2. Check children (standard behavior)
-        for entry in fs::read_dir(base).into_iter().flatten().flatten() {
+        for entry in super::checked_scan::read_dir_entries_or_record_failure(failures, base) {
             let path = entry.path();
             if !path.is_dir() {
                 continue;
@@ -404,7 +407,7 @@ impl ChatGptConnector {
             if !root.path.exists() || path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
-            let conv_dirs = Self::find_conversation_dirs(&root.path);
+            let conv_dirs = Self::find_conversation_dirs(&root.path, &mut failures);
             for (dir_path, is_encrypted) in conv_dirs {
                 if path_is_excluded(&dir_path, &excluded_paths) {
                     continue;
@@ -930,7 +933,7 @@ impl Connector for ChatGptConnector {
                 continue;
             }
 
-            let conv_dirs = Self::find_conversation_dirs(&root.path);
+            let conv_dirs = Self::find_conversation_dirs(&root.path, &mut failures);
 
             for (dir_path, is_encrypted) in conv_dirs {
                 if path_is_excluded(&dir_path, &excluded_paths) {

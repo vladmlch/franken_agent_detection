@@ -151,7 +151,10 @@ impl CursorConnector {
     }
 
     /// Find all state.vscdb files in Cursor storage
-    pub(super) fn find_db_files(base: &Path) -> Vec<PathBuf> {
+    pub(super) fn find_db_files_checked(
+        base: &Path,
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
+    ) -> Vec<PathBuf> {
         let mut dbs = Vec::new();
 
         // 1. Check if base itself is a DB (explicit file scan)
@@ -183,7 +186,10 @@ impl CursorConnector {
         } else {
             base.join("workspaceStorage")
         };
-        dbs.extend(storage_roots::workspace_db_files(&workspace_storage));
+        dbs.extend(storage_roots::workspace_db_files_checked(
+            &workspace_storage,
+            failures,
+        ));
 
         // Keep connector traversal deterministic across filesystems/runs.
         dbs.sort();
@@ -191,7 +197,19 @@ impl CursorConnector {
         dbs
     }
 
-    pub(super) fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
+    #[cfg(test)]
+    pub(super) fn find_db_files(base: &Path) -> Vec<PathBuf> {
+        let mut failures =
+            crate::connectors::checked_scan::ScanFailures::sources("Cursor test");
+        let files = Self::find_db_files_checked(base, &mut failures);
+        failures.finish().unwrap();
+        files
+    }
+
+    pub(super) fn source_roots(
+        ctx: &ScanContext,
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
+    ) -> Vec<ScanRoot> {
         let mut roots: Vec<ScanRoot> = Vec::new();
         if ctx.use_default_detection() {
             if Self::looks_like_base(&ctx.data_dir) {
@@ -205,11 +223,12 @@ impl CursorConnector {
             for scan_root in &ctx.scan_roots {
                 // Some(empty) is a recognized but rejected/missing mirror.
                 // Do not retry its unsafe shape through local-layout probes.
-                let candidates = storage_roots::mirrored_db_files(scan_root).unwrap_or_else(|| {
-                    let mut candidates = Vec::new();
-                    Self::append_explicit_roots(&mut candidates, &scan_root.path);
-                    candidates
-                });
+                let candidates = storage_roots::mirrored_db_files_checked(scan_root, failures)
+                    .unwrap_or_else(|| {
+                        let mut candidates = Vec::new();
+                        Self::append_explicit_roots(&mut candidates, &scan_root.path);
+                        candidates
+                    });
                 roots.extend(candidates.into_iter().map(|path| scan_root.with_path(path)));
             }
         }
@@ -223,11 +242,13 @@ impl CursorConnector {
         let excluded_paths = excluded_scan_paths_from_env()?;
         let mut out = Vec::new();
         let mut seen_files = HashSet::new();
-        for root in Self::source_roots(ctx) {
+        let mut failures =
+            crate::connectors::checked_scan::ScanFailures::sources("Cursor discovery");
+        for root in Self::source_roots(ctx, &mut failures) {
             if path_is_excluded(&root.path, &excluded_paths) {
                 continue;
             }
-            for db_path in Self::find_db_files(&root.path) {
+            for db_path in Self::find_db_files_checked(&root.path, &mut failures) {
                 if path_is_excluded(&db_path, &excluded_paths) {
                     continue;
                 }
@@ -251,7 +272,6 @@ impl CursorConnector {
         }
         // Cursor Agent transcripts (gh #306) — mirror scan_agent_transcripts so
         // discovery covers every scanned source (conformance contract).
-        let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Cursor discovery");
         Self::discover_agent_sources(ctx, &excluded_paths, &mut out, &mut failures);
         failures.finish()?;
         Ok(out)

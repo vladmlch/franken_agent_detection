@@ -8,14 +8,19 @@ use super::ScanRoot;
 /// Enumerate only the documented workspace level; never walk project trees.
 /// Local callers retain their existing symlink behavior. Mirror callers apply
 /// the stricter transport-boundary check below before admitting each file.
-pub(super) fn workspace_db_files(base: &Path) -> Vec<PathBuf> {
+pub(super) fn workspace_db_files_checked(
+    base: &Path,
+    failures: &mut crate::connectors::checked_scan::ScanFailures,
+) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let direct = base.join("state.vscdb");
     if direct.is_file() {
         files.push(direct);
     }
-    if let Ok(entries) = fs::read_dir(base) {
-        for entry in entries.flatten() {
+    if base.exists() {
+        for entry in crate::connectors::checked_scan::read_dir_entries_or_record_failure(
+            failures, base,
+        ) {
             let file = entry.path().join("state.vscdb");
             if file.is_file() {
                 files.push(file);
@@ -27,11 +32,23 @@ pub(super) fn workspace_db_files(base: &Path) -> Vec<PathBuf> {
     files
 }
 
+#[cfg(test)]
+pub(super) fn workspace_db_files(base: &Path) -> Vec<PathBuf> {
+    let mut failures =
+        crate::connectors::checked_scan::ScanFailures::sources("Cursor test");
+    let files = workspace_db_files_checked(base, &mut failures);
+    failures.finish().unwrap();
+    files
+}
+
 /// `None` retains ordinary structural detection (including whole-home scans).
 /// `Some`, even when empty, means an explicitly identified Cursor transport
 /// container was handled. Do not fall back through a rejected symlink or let
 /// the container's unrelated children expand the requested provider scope.
-pub(super) fn mirrored_db_files(root: &ScanRoot) -> Option<Vec<PathBuf>> {
+pub(super) fn mirrored_db_files_checked(
+    root: &ScanRoot,
+    failures: &mut crate::connectors::checked_scan::ScanFailures,
+) -> Option<Vec<PathBuf>> {
     if !root.origin.is_remote() {
         return None;
     }
@@ -68,13 +85,22 @@ pub(super) fn mirrored_db_files(root: &ScanRoot) -> Option<Vec<PathBuf>> {
             files.push(global.join("state.vscdb"));
         }
         if let Some(workspaces) = root.mirrored_store(&["Cursor", "User", "workspaceStorage"]) {
-            files.extend(workspace_db_files(&workspaces));
+            files.extend(workspace_db_files_checked(&workspaces, failures));
         }
     }
     files.retain(|file| regular_mirror_file(&root.path, file));
     files.sort();
     files.dedup();
     Some(files)
+}
+
+#[cfg(test)]
+pub(super) fn mirrored_db_files(root: &ScanRoot) -> Option<Vec<PathBuf>> {
+    let mut failures =
+        crate::connectors::checked_scan::ScanFailures::sources("Cursor test");
+    let files = mirrored_db_files_checked(root, &mut failures);
+    failures.finish().unwrap();
+    files
 }
 
 /// Only admit existing regular files reached without links below the transport

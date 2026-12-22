@@ -134,7 +134,7 @@ impl CursorConnector {
         // provably-empty stores are skipped, and every other open failure
         // reaches the host.
         let mut all_db_paths: Vec<(ScanRoot, PathBuf)> = Vec::new();
-        let roots = Self::source_roots(ctx);
+        let roots = Self::source_roots(ctx, &mut failures);
 
         for root in &roots {
             if !root.path.exists() {
@@ -144,7 +144,7 @@ impl CursorConnector {
                 continue;
             }
 
-            for db_path in Self::find_db_files(&root.path) {
+            for db_path in Self::find_db_files_checked(&root.path, &mut failures) {
                 if path_is_excluded(&db_path, excluded_paths) {
                     continue;
                 }

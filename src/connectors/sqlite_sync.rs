@@ -897,7 +897,10 @@ fn same_process_holds_sqlite_fd(db_path: &Path, shm_path: &Path) -> bool {
             meta.ino() == target.ino()
         }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
         if let Ok(meta) = std::fs::metadata(entry.path())
             && meta.is_file()
             && (same_file(&meta, &db_meta) || same_file(&meta, &shm_meta))

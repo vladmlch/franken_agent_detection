@@ -305,7 +305,13 @@ impl Connector for OpenCodeConnector {
                 if !seen_session_files.insert(dedupe_path_key(&session_file)) {
                     continue;
                 }
-                if !session_has_updates(&session_file, &message_dir, &part_dir, ctx.since_ts) {
+                if !session_has_updates(
+                    &session_file,
+                    &message_dir,
+                    &part_dir,
+                    ctx.since_ts,
+                    &mut failures,
+                ) {
                     continue;
                 }
                 ctx.tick();

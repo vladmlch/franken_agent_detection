@@ -241,6 +241,45 @@ impl ScanFailures {
     }
 }
 
+/// Read one directory while retaining both open and per-entry iteration
+/// failures for the final scan result. Broken symlink entries are skipped
+/// after being recorded, matching [`checked_walk`].
+#[allow(dead_code)]
+pub fn read_dir_entries_or_record_failure(
+    failures: &mut ScanFailures,
+    path: &Path,
+) -> Vec<std::fs::DirEntry> {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) => {
+            failures.record(path, error);
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for item in entries {
+        match item {
+            Ok(entry) => match entry.file_type() {
+                Ok(kind) => {
+                    if kind.is_symlink() && !failures.verify_symlink_target(&entry.path()) {
+                        continue;
+                    }
+                    out.push(entry);
+                }
+                Err(error) => failures.record(
+                    &entry.path(),
+                    anyhow::Error::new(error).context("failed to inspect a directory entry"),
+                ),
+            },
+            Err(error) => failures.record(
+                path,
+                anyhow::Error::new(error).context("failed to read a directory entry"),
+            ),
+        }
+    }
+    out
+}
+
 /// Walk admitted paths while retaining traversal failures for the final scan
 /// result. Excluded subtrees are pruned before their entries are inspected.
 pub fn checked_walk<'a>(
@@ -394,6 +433,30 @@ mod core_tests {
             err.downcast_ref::<io::Error>().map(io::Error::kind),
             Some(io::ErrorKind::NotFound)
         );
+    }
+
+    #[test]
+    fn read_dir_open_error_is_recorded() {
+        let mut failures = ScanFailures::sources("ReadDirTest");
+        let missing = Path::new("/nonexistent-path-for-checked-read-dir-test");
+        assert!(read_dir_entries_or_record_failure(&mut failures, missing).is_empty());
+        let err = failures.finish().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::NotFound)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_dir_dangling_symlink_is_recorded_and_skipped() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("dangling"))
+            .unwrap();
+        let mut failures = ScanFailures::sources("ReadDirTest");
+        assert!(read_dir_entries_or_record_failure(&mut failures, dir.path()).is_empty());
+        let rendered = format!("{:#}", failures.finish().unwrap_err());
+        assert!(rendered.contains("dangling symlink"));
     }
 }
 

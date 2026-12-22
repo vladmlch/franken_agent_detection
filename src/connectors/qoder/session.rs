@@ -308,13 +308,20 @@ fn non_empty_json_field(val: &serde_json::Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn load_task_sidecars(subagents_dir: &Path) -> TaskSidecarIndex {
+fn load_task_sidecars(
+    subagents_dir: &Path,
+    failures: &mut crate::connectors::checked_scan::ScanFailures,
+) -> TaskSidecarIndex {
     let mut index = TaskSidecarIndex::default();
-    let Ok(entries) = fs::read_dir(subagents_dir) else {
+    if !subagents_dir.exists() {
         return index;
-    };
+    }
+    let entries = crate::connectors::checked_scan::read_dir_entries_or_record_failure(
+        failures,
+        subagents_dir,
+    );
     let mut paths: Vec<PathBuf> = entries
-        .flatten()
+        .into_iter()
         .map(|entry| entry.path())
         .filter(|path| {
             let name_ok = path
@@ -356,6 +363,7 @@ pub(super) fn subagent_metadata_and_external_id(
     path: &Path,
     model: Option<&str>,
     task_cache: &mut HashMap<PathBuf, TaskSidecarIndex>,
+    traversal_failures: &mut crate::connectors::checked_scan::ScanFailures,
 ) -> (Option<String>, serde_json::Value) {
     let subagents_dir = path.parent();
     let parent_id = subagents_dir
@@ -392,7 +400,7 @@ pub(super) fn subagent_metadata_and_external_id(
     let task = subagents_dir.and_then(|dir| {
         let index = task_cache
             .entry(dir.to_path_buf())
-            .or_insert_with(|| load_task_sidecars(dir));
+            .or_insert_with(|| load_task_sidecars(dir, traversal_failures));
         meta_tool_use_id
             .as_deref()
             .and_then(|id| index.by_parent_tool_use_id.get(id))

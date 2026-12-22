@@ -190,12 +190,14 @@ impl DevinConnector {
     }
 
     #[cfg(feature = "devin")]
-    fn push_acp_dir_dbs(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
+    fn push_acp_dir_dbs(
+        dir: &Path,
+        out: &mut Vec<PathBuf>,
+        failures: &mut super::checked_scan::ScanFailures,
+    ) {
+        let entries = super::checked_scan::read_dir_entries_or_record_failure(failures, dir);
         let mut found: Vec<PathBuf> = entries
-            .filter_map(std::result::Result::ok)
+            .into_iter()
             .map(|e| e.path())
             .filter(|p| Self::is_acp_db_file(p))
             .collect();
@@ -207,7 +209,10 @@ impl DevinConnector {
     /// name one `<uuid>.db`, an `acp-messages` dir, a `User` dir, or the
     /// parent `Devin` dir.
     #[cfg(feature = "devin")]
-    fn collect_acp_dbs_from_root(root: &Path) -> Vec<PathBuf> {
+    fn collect_acp_dbs_from_root(
+        root: &Path,
+        failures: &mut super::checked_scan::ScanFailures,
+    ) -> Vec<PathBuf> {
         let mut out = Vec::new();
         if root.is_file() {
             if Self::is_acp_db_file(root) {
@@ -219,15 +224,15 @@ impl DevinConnector {
             return out;
         }
         if root.file_name().and_then(|n| n.to_str()) == Some("acp-messages") {
-            Self::push_acp_dir_dbs(root, &mut out);
+            Self::push_acp_dir_dbs(root, &mut out, failures);
         }
         let direct_acp = root.join("acp-messages");
         if direct_acp.is_dir() {
-            Self::push_acp_dir_dbs(&direct_acp, &mut out);
+            Self::push_acp_dir_dbs(&direct_acp, &mut out, failures);
         }
         let user_acp = root.join("User").join("acp-messages");
         if user_acp.is_dir() {
-            Self::push_acp_dir_dbs(&user_acp, &mut out);
+            Self::push_acp_dir_dbs(&user_acp, &mut out, failures);
         }
         out
     }
@@ -237,13 +242,16 @@ impl DevinConnector {
 impl DevinConnector {
     /// Collect both CLI (`sessions.db`) and IDE (`acp-messages/*.db`) stores
     /// located under `root`.
-    fn collect_stores_under_root(root: &Path) -> Vec<PathBuf> {
+    fn collect_stores_under_root(
+        root: &Path,
+        failures: &mut super::checked_scan::ScanFailures,
+    ) -> Vec<PathBuf> {
         let mut found = Vec::new();
         let cli_db = Self::database_path_from_root(root);
         if cli_db.is_file() {
             found.push(cli_db);
         }
-        found.extend(Self::collect_acp_dbs_from_root(root));
+        found.extend(Self::collect_acp_dbs_from_root(root, failures));
         found
     }
 
@@ -251,7 +259,10 @@ impl DevinConnector {
     /// a `.db` data_dir; default detection (stores under data_dir scope the
     /// scan, then the env override, then default CLI + IDE locations); or,
     /// with explicit roots, every root that resolves to CLI or IDE stores.
-    fn database_candidates(ctx: &ScanContext) -> Vec<(ScanRoot, PathBuf)> {
+    fn database_candidates(
+        ctx: &ScanContext,
+        failures: &mut super::checked_scan::ScanFailures,
+    ) -> Vec<(ScanRoot, PathBuf)> {
         let mut candidates: Vec<(ScanRoot, PathBuf)> = Vec::new();
         if ctx.data_dir.extension().is_some_and(|ext| ext == "db") {
             candidates.push((ScanRoot::local(ctx.data_dir.clone()), ctx.data_dir.clone()));
@@ -259,7 +270,7 @@ impl DevinConnector {
             let scoped = if ctx.data_dir.as_os_str().is_empty() {
                 Vec::new()
             } else {
-                Self::collect_stores_under_root(&ctx.data_dir)
+                Self::collect_stores_under_root(&ctx.data_dir, failures)
             };
             if !scoped.is_empty() {
                 for db in scoped {
@@ -268,7 +279,7 @@ impl DevinConnector {
             } else if !ctx.allow_local_default_stores {
                 return candidates;
             } else if let Some(root) = env_path_nonempty(DEVIN_DATA_ROOT_ENV) {
-                for db in Self::collect_stores_under_root(&root) {
+                for db in Self::collect_stores_under_root(&root, failures) {
                     candidates.push((ScanRoot::local(db.clone()), db));
                 }
             } else {
@@ -276,7 +287,7 @@ impl DevinConnector {
                     candidates.push((ScanRoot::local(db.clone()), db));
                 }
                 for acp_dir in Self::default_acp_messages_dirs() {
-                    for db in Self::collect_acp_dbs_from_root(&acp_dir) {
+                    for db in Self::collect_acp_dbs_from_root(&acp_dir, failures) {
                         candidates.push((ScanRoot::local(db.clone()), db));
                     }
                 }
@@ -300,14 +311,14 @@ impl DevinConnector {
                     &["AppData", "Roaming", "Devin", "User", "acp-messages"][..],
                 ] {
                     if let Some(mirrored) = scan_root.mirrored_store(ide_rel) {
-                        for db in Self::collect_acp_dbs_from_root(&mirrored) {
+                        for db in Self::collect_acp_dbs_from_root(&mirrored, failures) {
                             candidates.push((scan_root.clone(), db));
                         }
                     }
                 }
                 let db = Self::database_path_from_root(&scan_root.path);
                 candidates.push((scan_root.clone(), db));
-                for db in Self::collect_acp_dbs_from_root(&scan_root.path) {
+                for db in Self::collect_acp_dbs_from_root(&scan_root.path, failures) {
                     candidates.push((scan_root.clone(), db));
                 }
             }
@@ -319,7 +330,10 @@ impl DevinConnector {
 
     fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = excluded_scan_paths_from_env()?;
-        Ok(Self::database_candidates(ctx)
+        let mut traversal_failures =
+            super::checked_scan::ScanFailures::sources("Devin discovery");
+        let candidates = Self::database_candidates(ctx, &mut traversal_failures);
+        let sources: Vec<_> = candidates
             .into_iter()
             .filter(|(root, db)| {
                 !path_is_excluded(&root.path, &excluded_paths)
@@ -358,7 +372,9 @@ impl DevinConnector {
                 }
                 sources
             })
-            .collect())
+            .collect();
+        traversal_failures.finish()?;
+        Ok(sources)
     }
 
     /// Dispatch a discovered SQLite store to either the CLI (`sessions.db`) or

@@ -15,6 +15,7 @@ use super::*;
 use crate::connectors::scan::ScanRoot;
 use serde_json::json;
 use std::fs;
+use std::path::Path;
 use tempfile::TempDir;
 
 // =========================================================================
@@ -103,12 +104,20 @@ fn connector_without_key_stores_none() {
 // find_conversation_dirs tests
 // =========================================================================
 
+fn find_conversation_dirs(base: &Path) -> Vec<(PathBuf, bool)> {
+    let mut failures =
+        crate::connectors::checked_scan::ScanFailures::sources("ChatGPT test");
+    let dirs = ChatGptConnector::find_conversation_dirs(base, &mut failures);
+    failures.finish().unwrap();
+    dirs
+}
+
 #[test]
 fn find_conversation_dirs_empty_for_nonexistent() {
     let dir = TempDir::new().unwrap();
     let base = dir.path().join("nonexistent");
 
-    let dirs = ChatGptConnector::find_conversation_dirs(&base);
+    let dirs = find_conversation_dirs(&base);
     assert!(dirs.is_empty());
 }
 
@@ -118,7 +127,7 @@ fn find_conversation_dirs_detects_v1_unencrypted() {
     let conv_dir = dir.path().join("conversations-abc123");
     fs::create_dir_all(&conv_dir).unwrap();
 
-    let dirs = ChatGptConnector::find_conversation_dirs(&dir.path().to_path_buf());
+    let dirs = find_conversation_dirs(&dir.path().to_path_buf());
 
     assert_eq!(dirs.len(), 1);
     assert!(!dirs[0].1); // Not encrypted
@@ -130,7 +139,7 @@ fn find_conversation_dirs_detects_v2_encrypted() {
     let conv_dir = dir.path().join("conversations-v2-abc123");
     fs::create_dir_all(&conv_dir).unwrap();
 
-    let dirs = ChatGptConnector::find_conversation_dirs(&dir.path().to_path_buf());
+    let dirs = find_conversation_dirs(&dir.path().to_path_buf());
 
     assert_eq!(dirs.len(), 1);
     assert!(dirs[0].1); // Encrypted
@@ -142,7 +151,7 @@ fn find_conversation_dirs_detects_v3_encrypted() {
     let conv_dir = dir.path().join("conversations-v3-abc123");
     fs::create_dir_all(&conv_dir).unwrap();
 
-    let dirs = ChatGptConnector::find_conversation_dirs(&dir.path().to_path_buf());
+    let dirs = find_conversation_dirs(&dir.path().to_path_buf());
 
     assert_eq!(dirs.len(), 1);
     assert!(dirs[0].1); // Encrypted
@@ -155,7 +164,7 @@ fn find_conversation_dirs_mixed_versions() {
     fs::create_dir_all(dir.path().join("conversations-v2-new")).unwrap();
     fs::create_dir_all(dir.path().join("other-folder")).unwrap();
 
-    let dirs = ChatGptConnector::find_conversation_dirs(&dir.path().to_path_buf());
+    let dirs = find_conversation_dirs(&dir.path().to_path_buf());
 
     assert_eq!(dirs.len(), 2);
     // One encrypted, one not
@@ -171,7 +180,7 @@ fn find_conversation_dirs_returns_sorted_order() {
     fs::create_dir_all(dir.path().join("conversations-zed")).unwrap();
     fs::create_dir_all(dir.path().join("conversations-alpha")).unwrap();
 
-    let dirs = ChatGptConnector::find_conversation_dirs(&dir.path().to_path_buf());
+    let dirs = find_conversation_dirs(&dir.path().to_path_buf());
     assert_eq!(dirs.len(), 2);
 
     let names: Vec<_> = dirs

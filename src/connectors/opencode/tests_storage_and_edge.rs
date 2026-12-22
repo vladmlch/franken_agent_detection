@@ -134,12 +134,16 @@ fn session_has_updates_detects_message_file_change() {
     let updated_message_file = message_dir.join("msg-2.json");
     fs::write(&updated_message_file, r#"{"id":"msg-2","role":"user"}"#).unwrap();
 
+    let mut failures =
+        crate::connectors::checked_scan::ScanFailures::sources("OpenCode test");
     assert!(session_has_updates(
         &session_file,
         &storage.join("message"),
         &storage.join("part"),
-        Some(since_ts)
+        Some(since_ts),
+        &mut failures
     ));
+    failures.finish().unwrap();
 }
 
 #[test]
@@ -165,12 +169,47 @@ fn session_has_updates_detects_part_file_change() {
     fs::create_dir_all(&part_dir_for_message).unwrap();
     fs::write(part_dir_for_message.join("part-1.json"), r#"{"text":"hi"}"#).unwrap();
 
+    let mut failures =
+        crate::connectors::checked_scan::ScanFailures::sources("OpenCode test");
     assert!(session_has_updates(
         &session_file,
         &storage.join("message"),
         &storage.join("part"),
-        Some(since_ts)
+        Some(since_ts),
+        &mut failures
     ));
+    failures.finish().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn session_has_updates_records_dangling_message_entry() {
+    let dir = TempDir::new().unwrap();
+    let storage = dir.path();
+    let session_dir = storage.join("session/proj");
+    let message_dir = storage.join("message/session-1");
+    fs::create_dir_all(&session_dir).unwrap();
+    fs::create_dir_all(&message_dir).unwrap();
+
+    let session_file = session_dir.join("session-1.json");
+    fs::write(&session_file, r#"{"id":"session-1"}"#).unwrap();
+    std::os::unix::fs::symlink(
+        storage.join("missing-target"),
+        message_dir.join("dangling.json"),
+    )
+    .unwrap();
+
+    let mut failures =
+        crate::connectors::checked_scan::ScanFailures::sources("OpenCode test");
+    assert!(!session_has_updates(
+        &session_file,
+        &storage.join("message"),
+        &storage.join("part"),
+        Some(i64::MAX),
+        &mut failures
+    ));
+    let rendered = format!("{:#}", failures.finish().unwrap_err());
+    assert!(rendered.contains("dangling symlink"));
 }
 
 fn file_mtime_ms(path: &Path) -> i64 {

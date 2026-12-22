@@ -168,7 +168,10 @@ impl QoderConnector {
         in_subagents_dir && parent_ok && name_ok
     }
 
-    fn main_session_files(scan_target: &Path) -> Vec<PathBuf> {
+    fn main_session_files_checked(
+        scan_target: &Path,
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
+    ) -> Vec<PathBuf> {
         if scan_target.is_file() {
             if Self::is_main_session_file_name(scan_target)
                 && !Self::is_subagent_transcript_path(scan_target)
@@ -178,12 +181,16 @@ impl QoderConnector {
             return Vec::new();
         }
 
-        let Ok(top_entries) = fs::read_dir(scan_target) else {
+        if !scan_target.exists() {
             return Vec::new();
-        };
+        }
+        let top_entries = crate::connectors::checked_scan::read_dir_entries_or_record_failure(
+            failures,
+            scan_target,
+        );
 
         let mut files = Vec::new();
-        for entry in top_entries.flatten() {
+        for entry in top_entries {
             let path = entry.path();
             if !path.is_dir() {
                 if Self::is_main_session_file_name(&path) {
@@ -191,10 +198,9 @@ impl QoderConnector {
                 }
                 continue;
             }
-            let Ok(project_entries) = fs::read_dir(&path) else {
-                continue;
-            };
-            for proj_entry in project_entries.flatten() {
+            let project_entries =
+                crate::connectors::checked_scan::read_dir_entries_or_record_failure(failures, &path);
+            for proj_entry in project_entries {
                 let child = proj_entry.path();
                 if !child.is_dir() && Self::is_main_session_file_name(&child) {
                     files.push(child);
@@ -205,7 +211,19 @@ impl QoderConnector {
         files
     }
 
-    fn subagent_session_files(scan_target: &Path) -> Vec<PathBuf> {
+    #[cfg(test)]
+    fn main_session_files(scan_target: &Path) -> Vec<PathBuf> {
+        let mut failures =
+            crate::connectors::checked_scan::ScanFailures::sources("Qoder test");
+        let files = Self::main_session_files_checked(scan_target, &mut failures);
+        failures.finish().unwrap();
+        files
+    }
+
+    fn subagent_session_files(
+        scan_target: &Path,
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
+    ) -> Vec<PathBuf> {
         if scan_target.is_file() {
             if Self::is_subagent_transcript_path(scan_target) {
                 return vec![scan_target.to_path_buf()];
@@ -213,20 +231,26 @@ impl QoderConnector {
             return Vec::new();
         }
 
-        let Ok(top_entries) = fs::read_dir(scan_target) else {
+        if !scan_target.exists() {
             return Vec::new();
-        };
+        }
+        let top_entries = crate::connectors::checked_scan::read_dir_entries_or_record_failure(
+            failures,
+            scan_target,
+        );
 
         let mut files = Vec::new();
-        for entry in top_entries.flatten() {
+        for entry in top_entries {
             let project_dir = entry.path();
             if !project_dir.is_dir() {
                 continue;
             }
-            let Ok(project_entries) = fs::read_dir(&project_dir) else {
-                continue;
-            };
-            for session_entry in project_entries.flatten() {
+            let project_entries =
+                crate::connectors::checked_scan::read_dir_entries_or_record_failure(
+                    failures,
+                    &project_dir,
+                );
+            for session_entry in project_entries {
                 let session_dir = session_entry.path();
                 if !session_dir.is_dir() {
                     continue;
@@ -238,10 +262,15 @@ impl QoderConnector {
                     continue;
                 }
                 let subagents_dir = session_dir.join("subagents");
-                let Ok(subagent_entries) = fs::read_dir(&subagents_dir) else {
+                if !subagents_dir.exists() {
                     continue;
-                };
-                for sub_entry in subagent_entries.flatten() {
+                }
+                let subagent_entries =
+                    crate::connectors::checked_scan::read_dir_entries_or_record_failure(
+                        failures,
+                        &subagents_dir,
+                    );
+                for sub_entry in subagent_entries {
                     let sub_path = sub_entry.path();
                     if !sub_path.is_dir() && Self::is_subagent_transcript_path(&sub_path) {
                         files.push(sub_path);
@@ -253,9 +282,12 @@ impl QoderConnector {
         files
     }
 
-    fn all_session_files(scan_target: &Path) -> Vec<PathBuf> {
-        let mut files = Self::main_session_files(scan_target);
-        files.extend(Self::subagent_session_files(scan_target));
+    fn all_session_files(
+        scan_target: &Path,
+        failures: &mut crate::connectors::checked_scan::ScanFailures,
+    ) -> Vec<PathBuf> {
+        let mut files = Self::main_session_files_checked(scan_target, failures);
+        files.extend(Self::subagent_session_files(scan_target, failures));
         files
     }
 
@@ -325,11 +357,13 @@ impl QoderConnector {
         let mut seen_files = HashSet::new();
         let mut seen_title_files = HashSet::new();
         let mut out = Vec::new();
+        let mut failures =
+            crate::connectors::checked_scan::ScanFailures::sources("Qoder discovery");
         for root in Self::source_roots(ctx) {
             if !root.path.exists() {
                 continue;
             }
-            for path in Self::all_session_files(&root.path) {
+            for path in Self::all_session_files(&root.path, &mut failures) {
                 if path_is_excluded(&path, &excluded_paths) {
                     tracing::debug!(
                         path = %path.display(),
@@ -385,6 +419,7 @@ impl QoderConnector {
                 }
             }
         }
+        failures.finish()?;
         Ok(out)
     }
 }
@@ -415,6 +450,7 @@ fn scan_qoder_with_title_resolver(
     let roots = QoderConnector::source_roots(ctx);
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
     let mut read_failures = SourceReadFailures::default();
+    let mut traversal_failures = crate::connectors::checked_scan::ScanFailures::sources("Qoder");
     let mut task_cache: HashMap<PathBuf, TaskSidecarIndex> = HashMap::new();
     let mut title_db_cache: HashMap<PathBuf, (Vec<DiscoveredSourceFile>, HashMap<String, String>)> = HashMap::new();
 
@@ -422,7 +458,7 @@ fn scan_qoder_with_title_resolver(
         if !root.path.exists() {
             continue;
         }
-        for path in QoderConnector::all_session_files(&root.path) {
+        for path in QoderConnector::all_session_files(&root.path, &mut traversal_failures) {
             if path_is_excluded(&path, excluded_paths) {
                 tracing::debug!(
                     path = %path.display(),
@@ -516,6 +552,7 @@ fn scan_qoder_with_title_resolver(
                     &path,
                     filtered.model.as_deref(),
                     &mut task_cache,
+                    &mut traversal_failures,
                 );
                 let title = resolve_qoder_title(
                     None,
@@ -620,7 +657,9 @@ fn scan_qoder_with_title_resolver(
         }
     }
 
-    read_failures.finish()
+    traversal_failures
+        .finish()
+        .and_then(|()| read_failures.finish())
 }
 
 impl Connector for QoderConnector {

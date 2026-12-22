@@ -18,7 +18,6 @@
     clippy::unreadable_literal
 )]
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -189,6 +188,7 @@ pub(super) fn session_has_updates(
     message_root: &Path,
     part_root: &Path,
     since_ts: Option<i64>,
+    failures: &mut crate::connectors::checked_scan::ScanFailures,
 ) -> bool {
     if since_ts.is_none() {
         return true;
@@ -212,19 +212,20 @@ pub(super) fn session_has_updates(
     }
 
     let mut message_ids = Vec::new();
-    if let Ok(entries) = fs::read_dir(&session_msg_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
+    for entry in crate::connectors::checked_scan::read_dir_entries_or_record_failure(
+        failures,
+        &session_msg_dir,
+    ) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if path.extension().map(|ext| ext == "json").unwrap_or(false) {
+            if file_modified_since(&path, since_ts) {
+                return true;
             }
-            if path.extension().map(|ext| ext == "json").unwrap_or(false) {
-                if file_modified_since(&path, since_ts) {
-                    return true;
-                }
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    message_ids.push(stem.to_string());
-                }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                message_ids.push(stem.to_string());
             }
         }
     }
@@ -234,15 +235,16 @@ pub(super) fn session_has_updates(
         if !part_dir.exists() {
             continue;
         }
-        if let Ok(entries) = fs::read_dir(&part_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                if file_modified_since(&path, since_ts) {
-                    return true;
-                }
+        for entry in crate::connectors::checked_scan::read_dir_entries_or_record_failure(
+            failures,
+            &part_dir,
+        ) {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if file_modified_since(&path, since_ts) {
+                return true;
             }
         }
     }

@@ -127,7 +127,7 @@ fn find_conversation_dirs_detects_v1_unencrypted() {
     let conv_dir = dir.path().join("conversations-abc123");
     fs::create_dir_all(&conv_dir).unwrap();
 
-    let dirs = find_conversation_dirs(&dir.path().to_path_buf());
+    let dirs = find_conversation_dirs(dir.path());
 
     assert_eq!(dirs.len(), 1);
     assert!(!dirs[0].1); // Not encrypted
@@ -139,7 +139,7 @@ fn find_conversation_dirs_detects_v2_encrypted() {
     let conv_dir = dir.path().join("conversations-v2-abc123");
     fs::create_dir_all(&conv_dir).unwrap();
 
-    let dirs = find_conversation_dirs(&dir.path().to_path_buf());
+    let dirs = find_conversation_dirs(dir.path());
 
     assert_eq!(dirs.len(), 1);
     assert!(dirs[0].1); // Encrypted
@@ -151,7 +151,7 @@ fn find_conversation_dirs_detects_v3_encrypted() {
     let conv_dir = dir.path().join("conversations-v3-abc123");
     fs::create_dir_all(&conv_dir).unwrap();
 
-    let dirs = find_conversation_dirs(&dir.path().to_path_buf());
+    let dirs = find_conversation_dirs(dir.path());
 
     assert_eq!(dirs.len(), 1);
     assert!(dirs[0].1); // Encrypted
@@ -164,7 +164,7 @@ fn find_conversation_dirs_mixed_versions() {
     fs::create_dir_all(dir.path().join("conversations-v2-new")).unwrap();
     fs::create_dir_all(dir.path().join("other-folder")).unwrap();
 
-    let dirs = find_conversation_dirs(&dir.path().to_path_buf());
+    let dirs = find_conversation_dirs(dir.path());
 
     assert_eq!(dirs.len(), 2);
     // One encrypted, one not
@@ -180,7 +180,7 @@ fn find_conversation_dirs_returns_sorted_order() {
     fs::create_dir_all(dir.path().join("conversations-zed")).unwrap();
     fs::create_dir_all(dir.path().join("conversations-alpha")).unwrap();
 
-    let dirs = find_conversation_dirs(&dir.path().to_path_buf());
+    let dirs = find_conversation_dirs(dir.path());
     assert_eq!(dirs.len(), 2);
 
     let names: Vec<_> = dirs

@@ -43,6 +43,7 @@
     clippy::unreadable_literal
 )]
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -52,7 +53,7 @@ use aes_gcm::{
 };
 use anyhow::{Context, Result};
 use base64::prelude::*;
-use serde_json::Value;
+use serde_json::{Map as JsonMap, Value};
 
 use super::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
@@ -73,6 +74,240 @@ const NONCE_SIZE: usize = 12;
 const TAG_SIZE: usize = 16;
 /// AES-256 key size (32 bytes)
 const KEY_SIZE: usize = 32;
+
+#[derive(Clone, Debug)]
+struct MappingNodeLayout {
+    is_active_branch: bool,
+    active_branch_index: Option<usize>,
+    branch_order: usize,
+    branch_root_id: Option<String>,
+    sort_path: Vec<String>,
+}
+
+#[derive(Debug)]
+struct OrderedMappingMessage<'a> {
+    parent: Option<String>,
+    node_id: String,
+    message: &'a Value,
+    is_active_branch: bool,
+    active_branch_index: Option<usize>,
+    branch_order: usize,
+    branch_root_id: Option<String>,
+    sort_path: Vec<String>,
+}
+
+#[derive(Debug)]
+struct MappingGraphLayout<'a> {
+    nodes: HashMap<String, MappingNodeLayout>,
+    messages: Vec<OrderedMappingMessage<'a>>,
+    active_branch_node_ids: Vec<String>,
+    missing_current_node: bool,
+    invalid_current_node: bool,
+    missing_parent_ids: Vec<String>,
+    cycle_node_ids: Vec<String>,
+    orphan_node_ids: Vec<String>,
+}
+
+/// Derive a deterministic rendering order and explicit branch provenance from
+/// ChatGPT's mapping DAG.
+///
+/// When `current_node` is valid, messages on the `current_node -> parent`
+/// chain are rendered first in root-to-leaf chain order. This order is
+/// topological rather than timestamp-derived, so regenerated branches whose
+/// timestamps tie or interleave cannot corrupt the active conversation.
+/// Inactive retry/edit branches are retained after the active chain, grouped
+/// by deterministic root-to-leaf DAG paths. Without a valid `current_node`,
+/// rendering intentionally keeps the historical timestamp order as a fallback
+/// while metadata still exposes the complete graph structure and guardrails.
+fn analyze_mapping_graph<'a>(
+    mapping: &'a JsonMap<String, Value>,
+    current_node: Option<&str>,
+) -> MappingGraphLayout<'a> {
+    let mut parents = HashMap::with_capacity(mapping.len());
+    for (node_id, node) in mapping {
+        parents.insert(
+            node_id.clone(),
+            node.get("parent")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        );
+    }
+
+    let missing_parent_ids: Vec<String> = {
+        let mut ids = BTreeSet::new();
+        for parent in parents.values().filter_map(|parent| parent.as_ref()) {
+            if !mapping.contains_key(parent) {
+                ids.insert(parent.clone());
+            }
+        }
+        ids.into_iter().collect()
+    };
+
+    let missing_current_node = current_node.is_none();
+    let mut invalid_current_node = false;
+    let mut cycle_node_ids = BTreeSet::new();
+    let mut active_rev = Vec::new();
+
+    if let Some(current) = current_node {
+        if !mapping.contains_key(current) {
+            invalid_current_node = true;
+        } else {
+            let mut seen = HashSet::new();
+            let mut cursor = current.to_string();
+            loop {
+                if !seen.insert(cursor.clone()) {
+                    cycle_node_ids.insert(cursor.clone());
+                    break;
+                }
+                let Some(node) = mapping.get(&cursor) else {
+                    break;
+                };
+                active_rev.push(cursor.clone());
+                let Some(parent) = node.get("parent").and_then(Value::as_str) else {
+                    break;
+                };
+                if !mapping.contains_key(parent) {
+                    break;
+                }
+                cursor = parent.to_string();
+            }
+        }
+    }
+    active_rev.reverse();
+    let active_branch_node_ids = active_rev;
+    let active_positions: HashMap<String, usize> = active_branch_node_ids
+        .iter()
+        .enumerate()
+        .map(|(index, node_id)| (node_id.clone(), index))
+        .collect();
+
+    let ancestry_path = |node_id: &str| -> (Vec<String>, bool, Option<String>) {
+        let mut lineage_rev = vec![node_id.to_string()];
+        let mut seen = HashSet::from([node_id.to_string()]);
+        let mut cursor = node_id.to_string();
+        let mut structurally_orphaned = false;
+        let mut cycle = None;
+
+        while let Some(parent) = parents
+            .get(&cursor)
+            .and_then(|parent| parent.as_ref())
+            .cloned()
+        {
+            if !mapping.contains_key(&parent) {
+                structurally_orphaned = true;
+                break;
+            }
+            if !seen.insert(parent.clone()) {
+                cycle = Some(parent);
+                structurally_orphaned = true;
+                break;
+            }
+            lineage_rev.push(parent.clone());
+            cursor = parent;
+        }
+
+        lineage_rev.reverse();
+        (lineage_rev, structurally_orphaned, cycle)
+    };
+
+    let mut nodes = HashMap::with_capacity(mapping.len());
+    let mut orphan_node_ids = BTreeSet::new();
+    for node_id in mapping.keys() {
+        let (sort_path, structurally_orphaned, cycle) = ancestry_path(node_id);
+        if structurally_orphaned {
+            orphan_node_ids.insert(node_id.clone());
+        }
+        if let Some(cycle) = cycle {
+            cycle_node_ids.insert(cycle);
+        }
+
+        let active_branch_index = active_positions.get(node_id).copied();
+        let first_inactive = sort_path
+            .iter()
+            .position(|part| !active_positions.contains_key(part))
+            .unwrap_or(0);
+        let branch_order = active_branch_index
+            .unwrap_or_else(|| sort_path.len().saturating_sub(first_inactive + 1));
+        let branch_root_id = sort_path
+            .get(first_inactive)
+            .cloned()
+            .or_else(|| sort_path.first().cloned());
+
+        nodes.insert(
+            node_id.clone(),
+            MappingNodeLayout {
+                is_active_branch: active_branch_index.is_some(),
+                active_branch_index,
+                branch_order,
+                branch_root_id,
+                sort_path,
+            },
+        );
+    }
+
+    let mut messages = Vec::new();
+    for (node_id, node) in mapping {
+        let Some(message) = node.get("message") else {
+            continue;
+        };
+        let Some(layout) = nodes.get(node_id) else {
+            continue;
+        };
+        messages.push(OrderedMappingMessage {
+            parent: node
+                .get("parent")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            node_id: node_id.clone(),
+            message,
+            is_active_branch: layout.is_active_branch,
+            active_branch_index: layout.active_branch_index,
+            branch_order: layout.branch_order,
+            branch_root_id: layout.branch_root_id.clone(),
+            sort_path: layout.sort_path.clone(),
+        });
+    }
+
+    let has_active_chain = !active_branch_node_ids.is_empty();
+    messages.sort_by(|a, b| {
+        match (a.active_branch_index, b.active_branch_index) {
+            (Some(a_index), Some(b_index)) => a_index.cmp(&b_index),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) if has_active_chain => a
+                .sort_path
+                .cmp(&b.sort_path)
+                .then_with(|| a.node_id.cmp(&b.node_id)),
+            (None, None) => {
+                // Historical fallback when the payload does not identify an
+                // active leaf: retain timestamp ordering, with deterministic
+                // node-id tie-breaking for equal timestamps.
+                let ts_a = a.message.get("create_time").and_then(Value::as_f64);
+                let ts_b = b.message.get("create_time").and_then(Value::as_f64);
+                match (ts_a, ts_b) {
+                    (Some(a_ts), Some(b_ts)) => a_ts
+                        .partial_cmp(&b_ts)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.node_id.cmp(&b.node_id)),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.node_id.cmp(&b.node_id),
+                }
+            }
+        }
+    });
+
+    MappingGraphLayout {
+        nodes,
+        messages,
+        active_branch_node_ids,
+        missing_current_node,
+        invalid_current_node,
+        missing_parent_ids,
+        cycle_node_ids: cycle_node_ids.into_iter().collect(),
+        orphan_node_ids: orphan_node_ids.into_iter().collect(),
+    }
+}
 
 pub struct ChatGptConnector {
     /// Explicitly injected encryption key for v2/v3 conversations.
@@ -535,37 +770,17 @@ impl ChatGptConnector {
         // Extract title
         let title = val.get("title").and_then(|v| v.as_str()).map(String::from);
 
+        let mut mapping_layout = None;
+
         // Parse messages from mapping structure (ChatGPT format)
         if let Some(mapping) = val.get("mapping").and_then(|v| v.as_object()) {
-            // Collect messages with their parent info for ordering
-            let mut msg_nodes: Vec<(Option<String>, String, &Value)> = Vec::new();
+            let layout =
+                analyze_mapping_graph(mapping, val.get("current_node").and_then(Value::as_str));
 
-            for (node_id, node) in mapping {
-                if let Some(msg) = node.get("message") {
-                    let parent = node
-                        .get("parent")
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
-                    msg_nodes.push((parent, node_id.clone(), msg));
-                }
-            }
-
-            // Simple ordering: sort by create_time if available
-            msg_nodes.sort_by(|a, b| {
-                let ts_a = a.2.get("create_time").and_then(|v| v.as_f64());
-                let ts_b = b.2.get("create_time").and_then(|v| v.as_f64());
-                match (ts_a, ts_b) {
-                    (Some(a_ts), Some(b_ts)) => a_ts
-                        .partial_cmp(&b_ts)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.1.cmp(&b.1)),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => a.1.cmp(&b.1),
-                }
-            });
-
-            for (parent, node_id, msg) in msg_nodes {
+            for ordered in &layout.messages {
+                let parent = ordered.parent.clone();
+                let node_id = ordered.node_id.clone();
+                let msg = ordered.message;
                 // Get role
                 let role = msg
                     .get("author")
@@ -643,6 +858,10 @@ impl ChatGptConnector {
                             serde_json::json!({
                                 "node_id": node_id,
                                 "parent_id": parent,
+                                "is_active_branch": ordered.is_active_branch,
+                                "active_branch_index": ordered.active_branch_index,
+                                "branch_order": ordered.branch_order,
+                                "branch_root_id": ordered.branch_root_id,
                             }),
                         );
                         if !invocations.is_empty() {
@@ -662,6 +881,8 @@ impl ChatGptConnector {
                     snippets: Vec::new(),
                 });
             }
+
+            mapping_layout = Some(layout);
         }
 
         // Also try simple messages array format
@@ -742,6 +963,49 @@ impl ChatGptConnector {
             return Ok(None);
         }
 
+        let mapping_graph = val
+            .get("mapping")
+            .and_then(Value::as_object)
+            .map(|mapping| {
+                mapping
+                    .iter()
+                    .map(|(id, node)| {
+                        let layout = mapping_layout
+                            .as_ref()
+                            .and_then(|graph| graph.nodes.get(id));
+                        (
+                            id.clone(),
+                            serde_json::json!({
+                                "parent": node.get("parent"),
+                                "children": node.get("children"),
+                                "message_id": node.pointer("/message/id"),
+                                "is_active_branch": layout.map_or(false, |layout| layout.is_active_branch),
+                                "active_branch_index": layout.and_then(|layout| layout.active_branch_index),
+                                "branch_order": layout.map(|layout| layout.branch_order),
+                                "branch_root_id": layout.and_then(|layout| layout.branch_root_id.clone()),
+                            }),
+                        )
+                    })
+                    .collect::<JsonMap<String, Value>>()
+            });
+        let active_branch = mapping_layout
+            .as_ref()
+            .map(|layout| layout.active_branch_node_ids.clone());
+        let branch_provenance = mapping_layout.as_ref().map(|layout| {
+            serde_json::json!({
+                "ordering_policy": if layout.active_branch_node_ids.is_empty() {
+                    "timestamp_fallback_without_valid_current_node"
+                } else {
+                    "active_chain_then_deterministic_branch_topology"
+                },
+                "missing_current_node": layout.missing_current_node,
+                "invalid_current_node": layout.invalid_current_node,
+                "missing_parent_ids": layout.missing_parent_ids,
+                "cycle_node_ids": layout.cycle_node_ids,
+                "orphan_node_ids": layout.orphan_node_ids,
+            })
+        });
+
         Ok(Some(NormalizedConversation {
             agent_slug: "chatgpt".to_string(),
             external_id: conv_id,
@@ -758,13 +1022,9 @@ impl ChatGptConnector {
                 // roots/system nodes that are not emitted as messages. Keep all
                 // branches until the caller chooses an explicit branch policy.
                 "current_node": val.get("current_node"),
-                "mapping_graph": val.get("mapping").and_then(Value::as_object).map(|mapping| {
-                    mapping.iter().map(|(id, node)| (id.clone(), serde_json::json!({
-                        "parent": node.get("parent"),
-                        "children": node.get("children"),
-                        "message_id": node.pointer("/message/id"),
-                    }))).collect::<serde_json::Map<String, Value>>()
-                }),
+                "active_branch": active_branch,
+                "mapping_graph": mapping_graph,
+                "branch_provenance": branch_provenance,
             }),
             messages,
         }))

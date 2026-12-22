@@ -1374,6 +1374,224 @@ fn mapping_keeps_branch_identity_and_current_node_without_dropping_retries() {
 }
 
 #[test]
+fn mapping_active_branch_order_survives_timestamp_ties_and_side_branch_interleaving() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("active-branch-order.json");
+    let conversation = json!({
+        "id": "active-branch-order",
+        "current_node": "active-b",
+        "mapping": {
+            "root": {"parent": null, "children": ["user"], "message": null},
+            "user": {"parent": "root", "children": ["active-a", "side-a"], "message": {
+                "id": "u", "author": {"role": "user"},
+                "content": {"parts": ["Question"]}, "create_time": 1.0
+            }},
+            // The active retry/edit chain ties timestamps with the inactive
+            // sibling at the first position and is interleaved by timestamp at
+            // the second position. Topology, not wall-clock order, must win.
+            "active-a": {"parent": "user", "children": ["active-b"], "message": {
+                "id": "aa", "author": {"role": "assistant"},
+                "content": {"parts": ["Active one"]}, "create_time": 2.0
+            }},
+            "active-b": {"parent": "active-a", "children": [], "message": {
+                "id": "ab", "author": {"role": "assistant"},
+                "content": {"parts": ["Active two"]}, "create_time": 4.0
+            }},
+            "side-a": {"parent": "user", "children": ["side-b"], "message": {
+                "id": "sa", "author": {"role": "assistant"},
+                "content": {"parts": ["Side one"]}, "create_time": 2.0
+            }},
+            "side-b": {"parent": "side-a", "children": [], "message": {
+                "id": "sb", "author": {"role": "assistant"},
+                "content": {"parts": ["Side two"]}, "create_time": 3.0
+            }}
+        }
+    });
+    fs::write(&file, conversation.to_string()).unwrap();
+    let connector = ChatGptConnector {
+        encryption_key: None,
+    };
+    let parsed = connector
+        .parse_conversation_file(&file, None, false)
+        .unwrap()
+        .unwrap();
+
+    let contents: Vec<&str> = parsed
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect();
+    assert_eq!(
+        contents,
+        [
+            "Question",
+            "Active one",
+            "Active two",
+            "Side one",
+            "Side two"
+        ],
+        "the active chain must be contiguous before retained inactive branches"
+    );
+
+    let active_one = &parsed.messages[1];
+    let graph = &active_one.extra["cass"]["chatgpt_graph"];
+    assert_eq!(graph["is_active_branch"], true);
+    assert_eq!(graph["active_branch_index"], 2);
+    assert_eq!(graph["branch_order"], 2);
+
+    let side_one = &parsed.messages[3];
+    let side_graph = &side_one.extra["cass"]["chatgpt_graph"];
+    assert_eq!(side_graph["is_active_branch"], false);
+    assert_eq!(side_graph["branch_root_id"], "side-a");
+    assert_eq!(side_graph["branch_order"], 0);
+    let side_two_graph = &parsed.messages[4].extra["cass"]["chatgpt_graph"];
+    assert_eq!(side_two_graph["branch_root_id"], "side-a");
+    assert_eq!(side_two_graph["branch_order"], 1);
+
+    assert_eq!(
+        parsed.metadata["active_branch"],
+        json!(["root", "user", "active-a", "active-b"])
+    );
+    assert_eq!(
+        parsed.metadata["mapping_graph"]["active-a"]["is_active_branch"],
+        true
+    );
+    assert_eq!(
+        parsed.metadata["mapping_graph"]["side-a"]["is_active_branch"],
+        false
+    );
+    assert_eq!(
+        parsed.metadata["branch_provenance"]["ordering_policy"],
+        "active_chain_then_deterministic_branch_topology"
+    );
+}
+
+#[test]
+fn mapping_missing_or_invalid_current_node_uses_timestamp_fallback_without_losing_messages() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("missing-current.json");
+    let conversation = json!({
+        "id": "missing-current",
+        "mapping": {
+            "z-newer": {"parent": null, "message": {
+                "id": "new", "author": {"role": "assistant"},
+                "content": {"parts": ["Newer"]}, "create_time": 2.0
+            }},
+            "a-older": {"parent": null, "message": {
+                "id": "old", "author": {"role": "user"},
+                "content": {"parts": ["Older"]}, "create_time": 1.0
+            }}
+        }
+    });
+    fs::write(&file, conversation.to_string()).unwrap();
+    let connector = ChatGptConnector {
+        encryption_key: None,
+    };
+    let parsed = connector
+        .parse_conversation_file(&file, None, false)
+        .unwrap()
+        .unwrap();
+
+    let contents: Vec<&str> = parsed
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect();
+    assert_eq!(contents, ["Older", "Newer"]);
+    assert_eq!(
+        parsed.metadata["branch_provenance"]["missing_current_node"],
+        true
+    );
+    assert_eq!(
+        parsed.metadata["branch_provenance"]["ordering_policy"],
+        "timestamp_fallback_without_valid_current_node"
+    );
+    assert!(
+        parsed.metadata["active_branch"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let invalid_file = dir.path().join("invalid-current.json");
+    let mut invalid = conversation.clone();
+    invalid["current_node"] = json!("not-in-mapping");
+    fs::write(&invalid_file, invalid.to_string()).unwrap();
+    let invalid_parsed = connector
+        .parse_conversation_file(&invalid_file, None, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(invalid_parsed.messages.len(), 2);
+    assert_eq!(
+        invalid_parsed.metadata["branch_provenance"]["invalid_current_node"],
+        true
+    );
+}
+
+#[test]
+fn mapping_missing_parents_and_cycles_are_bounded_and_reported_as_provenance() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("guarded-graph.json");
+    let conversation = json!({
+        "id": "guarded-graph",
+        "current_node": "active",
+        "mapping": {
+            "active": {"parent": null, "children": [], "message": {
+                "id": "active-message", "author": {"role": "assistant"},
+                "content": {"parts": ["Active"]}, "create_time": 1.0
+            }},
+            "cycle-a": {"parent": "cycle-b", "children": ["cycle-b"], "message": {
+                "id": "cycle-a-message", "author": {"role": "assistant"},
+                "content": {"parts": ["Cycle A"]}, "create_time": 2.0
+            }},
+            "cycle-b": {"parent": "cycle-a", "children": ["cycle-a"], "message": {
+                "id": "cycle-b-message", "author": {"role": "assistant"},
+                "content": {"parts": ["Cycle B"]}, "create_time": 3.0
+            }},
+            "orphan": {"parent": "missing-parent", "children": [], "message": {
+                "id": "orphan-message", "author": {"role": "user"},
+                "content": {"parts": ["Orphan"]}, "create_time": 4.0
+            }}
+        }
+    });
+    fs::write(&file, conversation.to_string()).unwrap();
+    let connector = ChatGptConnector {
+        encryption_key: None,
+    };
+    let parsed = connector
+        .parse_conversation_file(&file, None, false)
+        .unwrap()
+        .unwrap();
+
+    let contents: Vec<&str> = parsed
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect();
+    assert_eq!(contents.len(), 4);
+    assert_eq!(contents[0], "Active");
+    assert!(contents.contains(&"Cycle A"));
+    assert!(contents.contains(&"Cycle B"));
+    assert!(contents.contains(&"Orphan"));
+
+    assert_eq!(
+        parsed.metadata["branch_provenance"]["missing_parent_ids"],
+        json!(["missing-parent"])
+    );
+    let cycle_ids = parsed.metadata["branch_provenance"]["cycle_node_ids"]
+        .as_array()
+        .unwrap();
+    assert!(cycle_ids.contains(&json!("cycle-a")));
+    assert!(cycle_ids.contains(&json!("cycle-b")));
+    let orphan_ids = parsed.metadata["branch_provenance"]["orphan_node_ids"]
+        .as_array()
+        .unwrap();
+    assert!(orphan_ids.contains(&json!("orphan")));
+    assert!(orphan_ids.contains(&json!("cycle-a")));
+    assert!(orphan_ids.contains(&json!("cycle-b")));
+}
+
+#[test]
 fn mapping_parts_flatten_object_text_and_preserve_text_with_tool_blocks() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join("object_parts.json");

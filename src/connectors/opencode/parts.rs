@@ -356,6 +356,9 @@ pub(super) fn load_messages_with_exclusions(
                     continue;
                 }
                 let path = entry.path();
+                if !path.extension().map(|e| e == "json").unwrap_or(false) {
+                    continue;
+                }
                 if let Err(reason) = ids::storage_id_from_file_stem(path, "part") {
                     failures.record(path, anyhow::anyhow!(reason));
                     continue;

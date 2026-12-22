@@ -6,6 +6,21 @@ fn invalid(kind: &str, id: &str, reason: &str) -> String {
     format!("unsafe OpenCode {kind} id {id:?}: {reason}")
 }
 
+fn is_windows_device_name(id: &str) -> bool {
+    let base = id.split('.').next().unwrap_or(id);
+    if matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+    ) {
+        return true;
+    }
+    let bytes = base.as_bytes();
+    bytes.len() == 4
+        && (bytes[..3].eq_ignore_ascii_case(b"COM")
+            || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+        && bytes[3].is_ascii_digit()
+}
+
 pub(super) fn validate_storage_id_component(id: &str, kind: &str) -> Result<(), String> {
     if id.is_empty() {
         return Err(invalid(kind, id, "empty identifiers are not valid file components"));
@@ -31,6 +46,13 @@ pub(super) fn validate_storage_id_component(id: &str, kind: &str) -> Result<(), 
     }
     if id.chars().any(char::is_control) {
         return Err(invalid(kind, id, "control characters are not portable"));
+    }
+    if is_windows_device_name(id) {
+        return Err(invalid(
+            kind,
+            id,
+            "Windows device names are not portable filesystem components",
+        ));
     }
     if id.ends_with(['.', ' ']) {
         return Err(invalid(
@@ -92,6 +114,10 @@ mod tests {
             "trailing.",
             "trailing ",
             "...",
+            "NUL",
+            "nul.txt",
+            "COM1",
+            "lpt9",
         ] {
             assert!(
                 validate_storage_id_component(id, "session").is_err(),

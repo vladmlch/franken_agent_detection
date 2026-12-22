@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use super::OpenCodeConnector;
+use super::ids;
 use super::parts::session_has_updates;
 use crate::connectors::scan::{DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot};
 use crate::connectors::utils::{
@@ -439,10 +440,14 @@ impl OpenCodeConnector {
         out: &mut Vec<DiscoveredSourceFile>,
         failures: &mut crate::connectors::checked_scan::ScanFailures,
     ) {
-        let Some(session_id) = session_file.file_stem().and_then(|name| name.to_str()) else {
-            return;
+        let session_id = match ids::storage_id_from_file_stem(session_file, "session") {
+            Ok(id) => id,
+            Err(reason) => {
+                failures.record(session_file, anyhow::anyhow!(reason));
+                return;
+            }
         };
-        let session_msg_dir = message_dir.join(session_id);
+        let session_msg_dir = message_dir.join(&session_id);
         if !session_msg_dir.exists() || path_is_excluded(&session_msg_dir, excluded_paths) {
             return;
         }
@@ -491,19 +496,25 @@ impl OpenCodeConnector {
         out: &mut Vec<DiscoveredSourceFile>,
         failures: &mut crate::connectors::checked_scan::ScanFailures,
     ) {
-        let Some(message_id) = message_file.file_stem().and_then(|name| name.to_str()) else {
-            return;
+        let message_id = match ids::storage_id_from_file_stem(message_file, "message") {
+            Ok(id) => id,
+            Err(reason) => {
+                failures.record(message_file, anyhow::anyhow!(reason));
+                return;
+            }
         };
-        let message_part_dir = part_dir.join(message_id);
+        let message_part_dir = part_dir.join(&message_id);
         if !message_part_dir.exists() || path_is_excluded(&message_part_dir, excluded_paths) {
             return;
         }
-        for part_entry in crate::connectors::checked_scan::checked_walk(
+        let part_entries: Vec<_> = crate::connectors::checked_scan::checked_walk(
             &message_part_dir,
             usize::MAX,
             |path| path_is_excluded(path, excluded_paths),
             failures,
-        ) {
+        )
+        .collect();
+        for part_entry in part_entries {
             if !part_entry.file_type().is_file()
                 || path_is_excluded(part_entry.path(), excluded_paths)
                 || part_entry
@@ -511,6 +522,10 @@ impl OpenCodeConnector {
                     .extension()
                     .is_none_or(|ext| ext != "json")
             {
+                continue;
+            }
+            if let Err(reason) = ids::storage_id_from_file_stem(part_entry.path(), "part") {
+                failures.record(part_entry.path(), anyhow::anyhow!(reason));
                 continue;
             }
             out.push(

@@ -37,10 +37,13 @@
 )]
 
 mod discovery;
+mod ids;
 mod models;
 mod parts;
 mod sqlite;
 
+#[cfg(test)]
+mod tests_path_safety;
 #[cfg(test)]
 mod tests_sqlite_core;
 #[cfg(test)]
@@ -327,6 +330,13 @@ impl Connector for OpenCodeConnector {
                         continue;
                     }
                 };
+
+                if let Err(reason) =
+                    ids::validate_json_id_against_file(&session.id, &session_file, "session")
+                {
+                    failures.record(&session_file, anyhow::anyhow!(reason));
+                    continue;
+                }
 
                 // Deduplicate by session ID
                 if !seen_ids.insert(session.id.clone()) {

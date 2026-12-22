@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use super::ids;
 use super::models::{LoadedPart, MessageInfo, PartInfo, SessionInfo};
 use crate::connectors::sqlite_sync::{Row, RowExt, SqliteValue};
 use crate::connectors::unwrap_skill_invocations;
@@ -198,12 +199,12 @@ pub(super) fn session_has_updates(
         return true;
     }
 
-    let session_id = session_file
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::to_string);
-    let Some(session_id) = session_id else {
-        return true;
+    let session_id = match ids::storage_id_from_file_stem(session_file, "session") {
+        Ok(id) => id,
+        Err(reason) => {
+            failures.record(session_file, anyhow::anyhow!(reason));
+            return false;
+        }
     };
 
     let session_msg_dir = message_root.join(&session_id);
@@ -224,8 +225,9 @@ pub(super) fn session_has_updates(
             if file_modified_since(&path, since_ts) {
                 return true;
             }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                message_ids.push(stem.to_string());
+            match ids::storage_id_from_file_stem(&path, "message") {
+                Ok(stem) => message_ids.push(stem),
+                Err(reason) => failures.record(&path, anyhow::anyhow!(reason)),
             }
         }
     }
@@ -305,6 +307,13 @@ pub(super) fn load_messages_with_exclusions(
     .collect();
 
     for msg_file in msg_files {
+        let filename_message_id = match ids::storage_id_from_file_stem(&msg_file, "message") {
+            Ok(id) => id,
+            Err(reason) => {
+                failures.record(&msg_file, anyhow::anyhow!(reason));
+                continue;
+            }
+        };
         // Cap the read (message JSONs embed full tool outputs) and strip a
         // leading UTF-8 BOM, which serde_json rejects (same as session files).
         let content = match read_capped(&msg_file) {
@@ -323,6 +332,11 @@ pub(super) fn load_messages_with_exclusions(
             Ok(m) => m,
             Err(_) => continue,
         };
+        if let Err(reason) = ids::validate_json_id_against_file(&msg_info.id, &msg_file, "message") {
+            failures.record(&msg_file, anyhow::anyhow!(reason));
+            continue;
+        }
+        debug_assert_eq!(filename_message_id, msg_info.id);
 
         // Load parts for this specific message, keeping the raw part JSON
         // alongside the decoded fields (F14) so the whole record survives.
@@ -330,16 +344,22 @@ pub(super) fn load_messages_with_exclusions(
         let msg_part_dir = part_dir.join(&msg_info.id);
 
         if msg_part_dir.exists() && !path_is_excluded(&msg_part_dir, excluded_paths) {
-            for entry in crate::connectors::checked_scan::checked_walk(
+            let part_entries: Vec<_> = crate::connectors::checked_scan::checked_walk(
                 &msg_part_dir,
                 1,
                 |path| path_is_excluded(path, excluded_paths),
                 failures,
-            ) {
+            )
+            .collect();
+            for entry in part_entries {
                 if !entry.file_type().is_file() || path_is_excluded(entry.path(), excluded_paths) {
                     continue;
                 }
                 let path = entry.path();
+                if let Err(reason) = ids::storage_id_from_file_stem(path, "part") {
+                    failures.record(path, anyhow::anyhow!(reason));
+                    continue;
+                }
                 if path.extension().map(|e| e == "json").unwrap_or(false)
                     && let Some(content) = read_capped(path)
                         .ok()
@@ -348,6 +368,26 @@ pub(super) fn load_messages_with_exclusions(
                     && let Ok(raw) = serde_json::from_str::<serde_json::Value>(&content)
                     && let Ok(info) = serde_json::from_value::<PartInfo>(raw.clone())
                 {
+                    let validation = info.id.as_deref().map_or(Ok(()), |id| {
+                        ids::validate_json_id_against_file(id, path, "part")
+                    });
+                    let validation = validation.and_then(|()| {
+                        info.message_id.as_deref().map_or(Ok(()), |id| {
+                            if id == msg_info.id {
+                                ids::validate_storage_id_component(id, "message")
+                            } else {
+                                Err(format!(
+                                    "unsafe OpenCode message id mismatch in {}: part message id {id:?} != parent message id {:?}",
+                                    path.display(),
+                                    msg_info.id
+                                ))
+                            }
+                        })
+                    });
+                    if let Err(reason) = validation {
+                        failures.record(path, anyhow::anyhow!(reason));
+                        continue;
+                    }
                     parts.push(LoadedPart { info, raw });
                 }
             }

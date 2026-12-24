@@ -37,6 +37,8 @@
 //! - [`shutdown_driver`] is a `const fn` compatibility no-op returning `true`.
 //! - [`FrankenError`] is re-exported as a type alias for [`SqliteError`].
 
+#![forbid(unsafe_code)]
+
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -172,15 +174,15 @@ where
 #[macro_export]
 macro_rules! fad_sqlite_params {
     () => {{
-        const EMPTY: &[$crate::connectors::sqlite_sync::ParamValue] = &[];
+        const EMPTY: &[$crate::ParamValue] = &[];
         EMPTY
     }};
     ($($val:expr),+ $(,)?) => {
-        &[$($crate::connectors::sqlite_sync::ParamValue::from($val)),+]
+        &[$($crate::ParamValue::from($val)),+]
     };
 }
 
-pub use fad_sqlite_params as params;
+pub use crate::fad_sqlite_params as params;
 
 /// Ergonomic row accessors matching the names the connectors already use.
 pub trait RowExt {

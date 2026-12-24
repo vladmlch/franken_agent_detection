@@ -1,0 +1,32 @@
+[package]
+name = "franken-agent-types"
+version = "0.3.11"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Shared detection, connector slug, and normalized conversation types for franken-agent-detection"
+repository = "https://github.com/Dicklesworthstone/franken_agent_detection"
+documentation = "https://docs.rs/franken-agent-types"
+
+[features]
+default = []
+normalized = ["dep:serde_json"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+unknown_lints = "allow"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+assert_is_empty = "allow"

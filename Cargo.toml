@@ -1,3 +1,14 @@
+[workspace]
+members = [
+    ".",
+    "crates/franken-agent-types",
+    "crates/franken-agent-discovery",
+    "crates/franken-agent-scan-core",
+    "crates/franken-agent-token-usage",
+    "crates/franken-agent-sqlite",
+]
+resolver = "2"
+
 [package]
 name = "franken-agent-detection"
 version = "0.3.11"
@@ -26,6 +37,13 @@ include = [
 ]
 
 [dependencies]
+# --- Workspace crates ---
+franken-agent-types = { path = "crates/franken-agent-types", version = "0.3.11" }
+franken-agent-discovery = { path = "crates/franken-agent-discovery", version = "0.3.11" }
+franken-agent-scan-core = { path = "crates/franken-agent-scan-core", version = "0.3.11", optional = true }
+franken-agent-token-usage = { path = "crates/franken-agent-token-usage", version = "0.3.11", optional = true }
+franken-agent-sqlite = { path = "crates/franken-agent-sqlite", version = "0.3.11", optional = true }
+
 # --- Always-on (detection + connector shared) ---
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
@@ -48,13 +66,13 @@ base64 = { version = "0.23", optional = true }
 
 # --- Optional: SQLite-backed session databases ---
 # Bundled SQLite engine behind the synchronous facade in
-# connectors/sqlite_sync.rs; that module owns the zero-mutation open
-# policy for external app stores.
+# franken-agent-sqlite; that crate owns the zero-mutation open policy for
+# external app stores. Retained here so devin/tests.rs can inspect DBs directly.
 rusqlite = { version = "=0.40.2", features = ["bundled", "modern_sqlite"], optional = true }
 # Temp-dir free-space probe for the F9 snapshot-copy budget (F18,
-# src/connectors/sqlite_sync.rs): this crate forbids `unsafe`, so the
-# statvfs call rides fs4's safe API. default-features = false — only the
-# ungated `available_space` probe is used, not the file-lock traits.
+# franken-agent-sqlite): this crate forbids `unsafe`, so the statvfs call rides
+# fs4's safe API. default-features = false — only the ungated `available_space`
+# probe is used, not the file-lock traits.
 fs4 = { version = "0.13", default-features = false, optional = true }
 # Codex stores compressed rollouts as Zstandard frames (`rollout-*.jsonl.zst`);
 # see the `codex-zstd` feature. Kept on 0.13 to share cass's existing copy.
@@ -64,6 +82,10 @@ zstd = { version = "0.13", default-features = false, optional = true }
 default = []
 # Base connector support: shared deps for built-in non-SQLite connectors
 connectors = [
+    "franken-agent-types/normalized",
+    "franken-agent-discovery/tracing",
+    "dep:franken-agent-scan-core",
+    "dep:franken-agent-token-usage",
     "dep:anyhow",
     "dep:serde_json",
     "dep:walkdir",
@@ -77,7 +99,7 @@ chatgpt = ["connectors", "dep:aes-gcm", "dep:base64"]
 # Internal base for the SQLite-backed connectors: the bundled `rusqlite`
 # engine plus the `fs4` free-space probe the F18 snapshot budget needs.
 # Also usable alone to build and test the `sqlite_sync` facade.
-_sqlite-sync = ["connectors", "dep:rusqlite", "dep:fs4"]
+_sqlite-sync = ["connectors", "dep:franken-agent-sqlite", "dep:rusqlite", "dep:fs4"]
 # Cursor: SQLite database access for state.vscdb
 cursor = ["_sqlite-sync", "dep:urlencoding"]
 # OpenCode: SQLite database access for v1.2+ opencode.db
@@ -106,14 +128,17 @@ all-connectors = [
 tempfile = "3.27"
 serial_test = "4"
 
-[lints.rust]
+[lints]
+workspace = true
+
+[workspace.lints.rust]
 unsafe_code = "forbid"
 # The pinned reference toolchain and floating stable lanes do not yet know
 # the same newly added clippy lint names. Unknown lint names are therefore
 # non-fatal by design; concrete enabled lints still run wherever available.
 unknown_lints = "allow"
 
-[lints.clippy]
+[workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
 module_name_repetitions = "allow"

@@ -1,6 +1,6 @@
 //! Prefix trie for workspace path rewriting.
 
-use crate::types::{PathMapping, agent_name_matches_filter};
+use franken_agent_types::{PathMapping, agent_name_matches_filter};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -104,11 +104,11 @@ impl PathTrie {
 
         for node in prefix_nodes.iter().rev() {
             for candidate in &node.mappings {
-                if candidate.applies_to_agent(agent)
-                    && let Some(rewritten) = candidate.mapping.apply(path)
-                {
-                    self.hit_count.fetch_add(1, Ordering::Relaxed);
-                    return rewritten;
+                if candidate.applies_to_agent(agent) {
+                    if let Some(rewritten) = candidate.mapping.apply(path) {
+                        self.hit_count.fetch_add(1, Ordering::Relaxed);
+                        return rewritten;
+                    }
                 }
             }
         }
@@ -135,7 +135,7 @@ impl PathTrie {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connectors::scan::ScanRoot;
+    use crate::scan::ScanRoot;
     use std::path::PathBuf;
 
     fn linear_lookup(mappings: &[PathMapping], path: &str, agent: Option<&str>) -> String {

@@ -1,5 +1,7 @@
 //! Per-message token usage extraction from raw connector payloads.
 
+#![forbid(unsafe_code)]
+
 use serde_json::Value;
 
 /// Quality indicator for extracted token data.
@@ -427,26 +429,26 @@ pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
         }
     }
 
-    if !fields.has_any_counts()
-        && extra.get("type").and_then(Value::as_str) == Some("event_msg")
-        && let Some(payload) = extra.get("payload")
-        && payload.get("type").and_then(Value::as_str) == Some("token_count")
-    {
-        // Real rollouts nest per-turn usage at info.last_token_usage
-        // (info.total_token_usage is cumulative — never attach it).
-        let usage_block = payload.pointer("/info/last_token_usage").unwrap_or(payload);
-        let fallback = read_codex_usage_block(usage_block);
-        if fields.service_tier.is_none() {
-            fields.service_tier = fallback.service_tier;
-        }
-        fields.input_tokens = fallback.input_tokens;
-        fields.uncached_input_tokens = fallback.uncached_input_tokens;
-        fields.output_tokens = fallback.output_tokens;
-        fields.cache_read_tokens = fallback.cache_read_tokens;
-        fields.cache_creation_tokens = fallback.cache_creation_tokens;
-        fields.thinking_tokens = fallback.thinking_tokens;
-        if fields.has_any_counts() {
-            data_source = TokenDataSource::Api;
+    if !fields.has_any_counts() && extra.get("type").and_then(Value::as_str) == Some("event_msg") {
+        if let Some(payload) = extra.get("payload") {
+            if payload.get("type").and_then(Value::as_str) == Some("token_count") {
+                // Real rollouts nest per-turn usage at info.last_token_usage
+                // (info.total_token_usage is cumulative — never attach it).
+                let usage_block = payload.pointer("/info/last_token_usage").unwrap_or(payload);
+                let fallback = read_codex_usage_block(usage_block);
+                if fields.service_tier.is_none() {
+                    fields.service_tier = fallback.service_tier;
+                }
+                fields.input_tokens = fallback.input_tokens;
+                fields.uncached_input_tokens = fallback.uncached_input_tokens;
+                fields.output_tokens = fallback.output_tokens;
+                fields.cache_read_tokens = fallback.cache_read_tokens;
+                fields.cache_creation_tokens = fallback.cache_creation_tokens;
+                fields.thinking_tokens = fallback.thinking_tokens;
+                if fields.has_any_counts() {
+                    data_source = TokenDataSource::Api;
+                }
+            }
         }
     }
 
@@ -696,10 +698,10 @@ fn extract_qwen_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
         base_total,
         read("thoughtsTokenCount", "thoughts"),
         read("totalTokenCount", "total"),
-    ) && base != total
-        && base.checked_add(thoughts) == Some(total)
-    {
-        extracted.output_tokens = candidates.and_then(|output| output.checked_add(thoughts));
+    ) {
+        if base != total && base.checked_add(thoughts) == Some(total) {
+            extracted.output_tokens = candidates.and_then(|output| output.checked_add(thoughts));
+        }
     }
     // The serialized record lacks provenance for locally estimated thoughts.
     // Leave thinking_tokens unset even when total reconciliation is possible.
@@ -977,7 +979,7 @@ pub fn extract_tokens_for_agent(
     content: &str,
     role: &str,
 ) -> ExtractedTokenUsage {
-    let resolved_slug = crate::canonical_connector_slug(agent_slug).unwrap_or(agent_slug);
+    let resolved_slug = franken_agent_types::canonical_connector_slug(agent_slug).unwrap_or(agent_slug);
     let extracted = match resolved_slug {
         "claude_code" | "claude" | "qoder" => extract_claude_code_tokens(extra),
         "codex" => extract_codex_tokens(extra),

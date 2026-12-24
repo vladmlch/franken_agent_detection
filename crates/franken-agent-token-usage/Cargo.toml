@@ -1,0 +1,16 @@
+[package]
+name = "franken-agent-token-usage"
+version = "0.3.11"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Per-message token usage extraction and model normalization for coding-agent payloads"
+repository = "https://github.com/Dicklesworthstone/franken_agent_detection"
+documentation = "https://docs.rs/franken-agent-token-usage"
+
+[dependencies]
+franken-agent-types = { path = "../franken-agent-types", version = "0.3.11" }
+serde_json = "1"
+
+[lints]
+workspace = true

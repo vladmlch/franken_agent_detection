@@ -15,33 +15,33 @@ pub(crate) mod json_stream;
 pub(crate) mod jsonl;
 #[cfg(feature = "opencode")]
 pub mod opencode;
-pub mod path_trie;
 pub mod qoder;
 pub mod qwen;
-pub mod scan;
 // Local fix (cass review 2026-11-02 F5, generalized by F9): store-style
 // SQLite connectors share one checked-scan collector so a store that
 // cannot be read fails the scan instead of hiding.
 pub(crate) mod checked_scan;
 pub(crate) mod sqlite_dependencies;
-// Internal synchronous `rusqlite` facade shared by every `*-sqlite`
-// connector feature (see connectors/sqlite_sync.rs); `_sqlite-sync` alone
-// builds it without the connector modules.
-#[cfg(feature = "_sqlite-sync")]
-pub mod sqlite_sync;
-pub mod token_extraction;
 pub mod utils;
 pub mod workspace_cache;
 
 #[cfg(test)]
 mod conformance_tests;
 
-pub use path_trie::PathTrie;
-pub use scan::{
-    DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanProgressTick, ScanRoot,
-    SourceCompletion, SourceScanHooks,
+pub use franken_agent_discovery::franken_detection_for_connector;
+pub use franken_agent_scan_core::{
+    Connector, DiscoveredSourceFile, DiscoveredSourceRole, PathTrie, ScanContext, ScanProgressTick,
+    ScanRoot, SourceCompletion, SourceScanHooks, path_trie, scan,
 };
-pub use token_extraction::{
+// Internal synchronous `rusqlite` facade shared by every `*-sqlite`
+// connector feature (see crates/franken-agent-sqlite); `_sqlite-sync` alone
+// builds it without the connector modules.
+#[cfg(feature = "_sqlite-sync")]
+pub use franken_agent_sqlite as sqlite_sync;
+#[cfg(feature = "_sqlite-sync")]
+pub use franken_agent_sqlite::fad_sqlite_params;
+pub use franken_agent_token_usage as token_extraction;
+pub use franken_agent_token_usage::{
     ExtractedTokenUsage, ModelInfo, TokenDataSource, estimate_tokens_from_content,
     extract_claude_code_tokens, extract_codex_tokens, extract_tokens_for_agent, normalize_model,
 };
@@ -50,99 +50,6 @@ pub use utils::{
     percent_decode_utf8, unwrap_skill_invocations,
 };
 pub use workspace_cache::WorkspaceCache;
-
-use std::path::PathBuf;
-
-use crate::types::{DetectionResult, NormalizedConversation};
-use crate::{AgentDetectError, AgentDetectOptions, detect_installed_agents};
-
-/// The interface that all agent connectors implement.
-///
-/// Each connector knows how to detect whether a particular coding agent
-/// is installed and how to scan its conversation history.
-pub trait Connector {
-    /// Detect whether this agent is installed on the system.
-    fn detect(&self) -> DetectionResult;
-
-    /// Scan conversation history for this agent.
-    fn scan(&self, ctx: &ScanContext) -> anyhow::Result<Vec<NormalizedConversation>>;
-
-    /// Whether this connector implements true callback-based streaming.
-    ///
-    /// Connectors that return `true` guarantee `scan_with_callback()` does not
-    /// first materialize the full corpus via `scan()`.
-    fn supports_streaming_scan(&self) -> bool {
-        false
-    }
-
-    /// Discover the raw source files this connector will consume for a scan.
-    ///
-    /// Implementations must use the same provider-specific root expansion,
-    /// filtering, and deduplication logic as `scan()` / `scan_with_callback()`.
-    /// The contract is intentionally file-oriented and pre-parse: callers such
-    /// as CASS can mirror precious source artifacts before parser failures,
-    /// malformed records, or projection bugs can make a session invisible.
-    fn discover_source_files(
-        &self,
-        _ctx: &ScanContext,
-    ) -> anyhow::Result<Vec<DiscoveredSourceFile>> {
-        Ok(Vec::new())
-    }
-
-    /// Scan conversation history and emit conversations incrementally.
-    ///
-    /// Connectors that can stream their traversal should override this to avoid
-    /// materializing their full corpus in memory. The default implementation
-    /// preserves current behavior by delegating to `scan()`.
-    fn scan_with_callback(
-        &self,
-        ctx: &ScanContext,
-        on_conversation: &mut dyn FnMut(NormalizedConversation) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        for conversation in self.scan(ctx)? {
-            on_conversation(conversation)?;
-        }
-        Ok(())
-    }
-
-    /// Whether `scan_with_source_boundaries()` emits trustworthy per-source
-    /// lifecycle events (FAD#22).
-    ///
-    /// `false` (the default) means the connector cannot prove source
-    /// boundaries; hosts must keep conservative resume behavior for it.
-    fn supports_source_boundaries(&self) -> bool {
-        false
-    }
-
-    /// Streaming scan with a per-source lifecycle for resumable ingestion
-    /// (FAD#22; cass gh#426).
-    ///
-    /// Contract for implementations that return `true` from
-    /// `supports_source_boundaries()`:
-    /// - source identity (provider slug, scan root, origin, canonical path,
-    ///   observed size/mtime) matches `discover_source_files()` exactly, with
-    ///   size/mtime captured BEFORE parsing begins;
-    /// - `hooks.should_scan()` runs before the source is parsed; a skipped
-    ///   source emits no conversations and no completion event;
-    /// - `hooks.complete()` fires only after EVERY conversation derived from
-    ///   that source has been delivered successfully — never on parse
-    ///   failure, conversation-callback failure, or cancellation;
-    /// - multi-file reconstruction sets name their required sidecars in the
-    ///   completion so the host knows which fingerprints authorize a skip.
-    ///
-    /// The default implementation is a truthful no-boundary fallback: it
-    /// delegates to `scan_with_callback()` and never invokes the hooks,
-    /// rather than fabricating guessed file boundaries.
-    fn scan_with_source_boundaries(
-        &self,
-        ctx: &ScanContext,
-        hooks: &mut SourceScanHooks<'_>,
-        on_conversation: &mut dyn FnMut(NormalizedConversation) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        let _ = hooks;
-        self.scan_with_callback(ctx, on_conversation)
-    }
-}
 
 #[cfg(test)]
 pub(crate) fn assert_discovery_covers_scan_sources<C: Connector + ?Sized>(
@@ -173,61 +80,6 @@ pub(crate) fn assert_discovery_covers_scan_sources<C: Connector + ?Sized>(
             scanned_path.display()
         );
     }
-}
-
-/// Map connector slugs to franken-agent-detection slugs.
-fn connector_to_franken_slug(connector_slug: &str) -> String {
-    match connector_slug.trim().to_ascii_lowercase().as_str() {
-        "claude_code" | "claude-code" => "claude".to_string(),
-        other => other.to_string(),
-    }
-}
-
-/// Best-effort detection from franken-agent-detection for supported connectors.
-///
-/// Returns `None` when a connector is not mapped to the franken slug set.
-/// Returns `Some(DetectionResult)` (including `detected=false`) for mapped
-/// connectors when the franken report is available.
-pub fn franken_detection_for_connector(connector_slug: &str) -> Option<DetectionResult> {
-    let slug = connector_to_franken_slug(connector_slug);
-    let dashed = slug.replace('_', "-");
-    let candidates = if dashed == slug {
-        vec![slug]
-    } else {
-        vec![slug, dashed]
-    };
-
-    for candidate in candidates {
-        let opts = AgentDetectOptions {
-            only_connectors: Some(vec![candidate.clone()]),
-            include_undetected: true,
-            root_overrides: Vec::new(),
-        };
-
-        let report = match detect_installed_agents(&opts) {
-            Ok(report) => report,
-            Err(AgentDetectError::UnknownConnectors { .. }) => continue,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "franken-agent-detection unavailable; connector detection will report not found"
-                );
-                return None;
-            }
-        };
-
-        let entry = report.installed_agents.into_iter().next()?;
-        let mut evidence = entry.evidence;
-        if evidence.is_empty() {
-            evidence.push(format!("franken detect slug={}", entry.slug));
-        }
-        return Some(DetectionResult {
-            detected: entry.detected,
-            evidence,
-            root_paths: entry.root_paths.into_iter().map(PathBuf::from).collect(),
-        });
-    }
-    None
 }
 
 /// Get all available connector factories.

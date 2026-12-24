@@ -60,7 +60,7 @@ check(
     f"public feature matrix drifted: Cargo.toml={public_features}, expected={expected_features}",
 )
 
-lib_rs = read("src/lib.rs")
+lib_rs = read("crates/franken-agent-types/src/slugs.rs")
 registry_match = re.search(
     r"const KNOWN_CONNECTORS: &\[&str\] = &\[(?P<body>.*?)\];",
     lib_rs,

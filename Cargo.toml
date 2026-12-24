@@ -73,7 +73,6 @@ rusqlite = { version = "=0.40.2", features = ["bundled", "modern_sqlite"], optio
 # franken-agent-sqlite): this crate forbids `unsafe`, so the statvfs call rides
 # fs4's safe API. default-features = false — only the ungated `available_space`
 # probe is used, not the file-lock traits.
-fs4 = { version = "0.13", default-features = false, optional = true }
 # Codex stores compressed rollouts as Zstandard frames (`rollout-*.jsonl.zst`);
 # see the `codex-zstd` feature. Kept on 0.13 to share cass's existing copy.
 zstd = { version = "0.13", default-features = false, optional = true }
@@ -99,7 +98,7 @@ chatgpt = ["connectors", "dep:aes-gcm", "dep:base64"]
 # Internal base for the SQLite-backed connectors: the bundled `rusqlite`
 # engine plus the `fs4` free-space probe the F18 snapshot budget needs.
 # Also usable alone to build and test the `sqlite_sync` facade.
-_sqlite-sync = ["connectors", "dep:franken-agent-sqlite", "dep:rusqlite", "dep:fs4"]
+_sqlite-sync = ["connectors", "dep:franken-agent-sqlite", "dep:rusqlite"]
 # Cursor: SQLite database access for state.vscdb
 cursor = ["_sqlite-sync", "dep:urlencoding"]
 # OpenCode: SQLite database access for v1.2+ opencode.db

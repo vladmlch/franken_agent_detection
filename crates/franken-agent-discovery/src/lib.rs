@@ -110,6 +110,7 @@ fn home_join(parts: &[&str]) -> Option<PathBuf> {
 
 /// Qwen's runtime store follows its own environment precedence, including
 /// tilde expansion and paths relative to the process working directory.
+///
 /// Keep this shared by detection and scanning so relocated stores agree.
 #[must_use]
 pub fn qwen_runtime_root_from_env() -> Option<PathBuf> {

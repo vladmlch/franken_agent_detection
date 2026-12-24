@@ -695,7 +695,7 @@ fn read_valid_wal_header(wal_path: &Path) -> Result<Option<WalHeaderInfo>, Sqlit
 fn wal_index_checksum(header_40: &[u8]) -> (u32, u32) {
     let mut s0 = 0_u32;
     let mut s1 = 0_u32;
-    for pair in header_40.chunks_exact(8) {
+    for pair in header_40.as_chunks::<8>().0 {
         let x0 = u32::from_ne_bytes([pair[0], pair[1], pair[2], pair[3]]);
         let x1 = u32::from_ne_bytes([pair[4], pair[5], pair[6], pair[7]]);
         s0 = s0.wrapping_add(x0).wrapping_add(s1);
@@ -1239,7 +1239,7 @@ fn provably_empty_page1_without_wal(db_path: &Path) -> bool {
 /// Guards against same-second write-checkpoint-truncate cycles that preserve
 /// header markers in [`SqliteContainerHeaderState`].
 pub const SQLITE_CONTAINER_REVERIFY_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(5 * 60);
+    std::time::Duration::from_mins(5);
 
 /// Zero-open SQLite + WAL header state for bounded freshness and change
 /// detection without opening a SQLite connection or touching `-shm`.

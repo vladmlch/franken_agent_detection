@@ -535,7 +535,7 @@ mod tests {
         let root = ScanRoot::remote(wrapper.clone(), Origin::remote("laptop"), None)
             .with_mirrored_source_path("/home/u/.qoder/projects/");
         assert_eq!(root.mirrored_store(&store), Some(projects.clone()));
-        assert!(root.clone().mirrored_store(&store).is_some());
+        assert!(root.mirrored_store(&store).is_some());
         assert!(root.with_path(projects).mirrored_store(&store).is_none());
         assert!(
             ScanRoot::local(wrapper)

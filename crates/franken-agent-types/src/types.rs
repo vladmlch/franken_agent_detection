@@ -509,7 +509,10 @@ mod tests {
 
         let filtered = PathMapping::with_agents("/a", "/b", vec!["claude".to_string()]);
         let filtered_json = serde_json::to_string(&filtered).unwrap();
-        assert_eq!(filtered_json, r#"{"from":"/a","to":"/b","agents":["claude"]}"#);
+        assert_eq!(
+            filtered_json,
+            r#"{"from":"/a","to":"/b","agents":["claude"]}"#
+        );
         assert_eq!(
             serde_json::from_str::<PathMapping>(&filtered_json).unwrap(),
             filtered
@@ -518,8 +521,14 @@ mod tests {
 
     #[test]
     fn platform_serde_roundtrip() {
-        assert_eq!(serde_json::to_string(&Platform::Macos).unwrap(), "\"macos\"");
-        assert_eq!(serde_json::to_string(&Platform::Linux).unwrap(), "\"linux\"");
+        assert_eq!(
+            serde_json::to_string(&Platform::Macos).unwrap(),
+            "\"macos\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Platform::Linux).unwrap(),
+            "\"linux\""
+        );
         assert_eq!(
             serde_json::to_string(&Platform::Windows).unwrap(),
             "\"windows\""
@@ -656,6 +665,9 @@ mod tests {
         assert_eq!(decoded.ended_at, conv.ended_at);
         assert_eq!(decoded.metadata, conv.metadata);
         assert_eq!(decoded.messages.len(), 1);
-        assert_eq!(decoded.messages[0].invocations, conv.messages[0].invocations);
+        assert_eq!(
+            decoded.messages[0].invocations,
+            conv.messages[0].invocations
+        );
     }
 }

@@ -979,7 +979,8 @@ pub fn extract_tokens_for_agent(
     content: &str,
     role: &str,
 ) -> ExtractedTokenUsage {
-    let resolved_slug = franken_agent_types::canonical_connector_slug(agent_slug).unwrap_or(agent_slug);
+    let resolved_slug =
+        franken_agent_types::canonical_connector_slug(agent_slug).unwrap_or(agent_slug);
     let extracted = match resolved_slug {
         "claude_code" | "claude" | "qoder" => extract_claude_code_tokens(extra),
         "codex" => extract_codex_tokens(extra),

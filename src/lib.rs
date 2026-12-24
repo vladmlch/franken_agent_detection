@@ -58,8 +58,6 @@ pub use connectors::chatgpt::ChatGptConnector;
 pub use connectors::cursor::CursorConnector;
 #[cfg(feature = "opencode")]
 pub use connectors::opencode::OpenCodeConnector;
-#[cfg(feature = "_sqlite-sync")]
-pub use franken_agent_sqlite::fad_sqlite_params;
 #[cfg(feature = "connectors")]
 pub use connectors::token_extraction::{
     ExtractedTokenUsage, ModelInfo, TokenDataSource, extract_devin_tokens,
@@ -76,6 +74,8 @@ pub use connectors::{
     get_connector_factories, normalize_model, parse_timestamp, percent_decode_utf8,
     qoder::QoderConnector, qwen::QwenConnector, token_extraction, unwrap_skill_invocations,
 };
+#[cfg(feature = "_sqlite-sync")]
+pub use franken_agent_sqlite::fad_sqlite_params;
 
 #[cfg(all(test, feature = "connectors"))]
 mod tests {

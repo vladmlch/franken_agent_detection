@@ -321,11 +321,7 @@ impl ScanContext {
 
     /// Apply workspace rewrites from the most specific matching [`ScanRoot`]
     /// in `scan_roots` for a discovered source path or root path.
-    pub fn apply_workspace_rewrite_for_path(
-        &self,
-        path: &Path,
-        conv: &mut NormalizedConversation,
-    ) {
+    pub fn apply_workspace_rewrite_for_path(&self, path: &Path, conv: &mut NormalizedConversation) {
         if let Some(root) = self
             .scan_roots
             .iter()

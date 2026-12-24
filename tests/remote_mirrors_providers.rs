@@ -89,11 +89,8 @@ fn remote_mirrors_discover_and_scan_provider_stores() {
                     .rewrite_workspace("/work/project", Some(slug)),
                 "/local/work/project"
             );
-            let ctx = ScanContext::with_roots(
-                tmp.path().join("state"),
-                vec![root.clone(), root],
-                None,
-            );
+            let ctx =
+                ScanContext::with_roots(tmp.path().join("state"), vec![root.clone(), root], None);
             let discovered = connector.discover_source_files(&ctx).unwrap();
             assert_eq!(discovered.len(), 1, "{slug} at depth {depth}");
             assert_eq!(discovered[0].source_path, target);

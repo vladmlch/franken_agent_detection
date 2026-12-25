@@ -1420,3 +1420,24 @@ fn scan_handles_multiple_rollout_files() {
 
     assert_eq!(convs.len(), 2);
 }
+
+#[test]
+fn wave_l_emits_reasoning_summary_and_skips_encrypted() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let sessions = dir.path().join("sessions/2026/12/25");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let body = concat!(
+        "{\"type\":\"response_item\",\"timestamp\":\"2026-12-25T10:00:00Z\",\"payload\":{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Checking WAL path\"}]}}\n",
+        "{\"type\":\"response_item\",\"timestamp\":\"2026-12-25T10:00:01Z\",\"payload\":{\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"gAAAAAB\"}}\n",
+        "{\"type\":\"response_item\",\"timestamp\":\"2026-12-25T10:00:02Z\",\"payload\":{\"role\":\"assistant\",\"content\":\"Done.\"}}\n"
+    );
+    std::fs::write(sessions.join("rollout-reasoning.jsonl"), body).unwrap();
+    let connector = CodexConnector::new();
+    let ctx = ScanContext::local_default(dir.path().to_path_buf(), None);
+    let convs = connector.scan(&ctx).unwrap();
+    assert_eq!(convs.len(), 1);
+    assert_eq!(convs[0].messages.len(), 2);
+    assert_eq!(convs[0].messages[0].role, "assistant");
+    assert_eq!(convs[0].messages[0].author.as_deref(), Some("reasoning"));
+    assert_eq!(convs[0].messages[0].content, "Checking WAL path");
+}

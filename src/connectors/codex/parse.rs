@@ -354,6 +354,41 @@ pub(super) fn parse_rollout_segment(
                                     snippets: Vec::new(),
                                 });
                             }
+                            // Reasoning summary items: emit non-empty plaintext summary
+                            // entries while skipping encrypted-only reasoning records.
+                            Some("reasoning") => {
+                                let mut parts: Vec<String> = Vec::new();
+                                if let Some(arr) = payload.get("summary").and_then(|v| v.as_array()) {
+                                    for item in arr {
+                                        if let Some(t) = item.as_str() {
+                                            let tr = t.trim();
+                                            if !tr.is_empty() {
+                                                parts.push(tr.to_string());
+                                            }
+                                        } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                                            let tr = t.trim();
+                                            if !tr.is_empty() {
+                                                parts.push(tr.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                let summary_text = parts.join("\n");
+                                if summary_text.trim().is_empty() {
+                                    continue;
+                                }
+                                update_time_bounds(&mut started_at, &mut ended_at, created);
+                                messages.push(NormalizedMessage {
+                                    idx: 0,
+                                    role: "assistant".to_string(),
+                                    author: Some("reasoning".to_string()),
+                                    created_at: created,
+                                    content: summary_text,
+                                    extra: val,
+                                    invocations: Vec::new(),
+                                    snippets: Vec::new(),
+                                });
+                            }
                             // Plain messages: assistant `output_text`,
                             // user/developer `input_text`, or legacy
                             // string content. Encrypted `reasoning`

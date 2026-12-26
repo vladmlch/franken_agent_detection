@@ -59,6 +59,10 @@ pub use connectors::cursor::CursorConnector;
 #[cfg(feature = "opencode")]
 pub use connectors::opencode::OpenCodeConnector;
 #[cfg(feature = "connectors")]
+pub use connectors::usage_summary::{
+    ConversationTokenUsage, TokenTotals, TokenUsageOverflow, summarize_conversation_usage,
+};
+#[cfg(feature = "connectors")]
 pub use connectors::token_extraction::{
     ExtractedTokenUsage, ModelInfo, TokenDataSource, extract_devin_tokens,
     extract_web_search_requests,

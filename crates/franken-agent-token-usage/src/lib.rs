@@ -4,6 +4,16 @@
 
 use serde_json::Value;
 
+/// Resolve metadata aliases only after validating each candidate. A null,
+/// structured value, or blank string must not hide a usable later alias.
+#[must_use]
+pub fn first_nonblank_string<'a>(value: &'a Value, paths: &[&str]) -> Option<&'a str> {
+    paths
+        .iter()
+        .filter_map(|path| value.pointer(path).and_then(Value::as_str))
+        .find(|candidate| !candidate.trim().is_empty())
+}
+
 /// Quality indicator for extracted token data.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum TokenDataSource {
@@ -221,7 +231,7 @@ pub fn extract_claude_code_tokens(extra: &Value) -> ExtractedTokenUsage {
         .map(|name| normalize_model(name).provider);
 
     let compact_usage = extra.pointer("/cass/token_usage");
-    let usage_block = compact_usage.or_else(|| extra.pointer("/message/usage"));
+    let usage_block = compact_usage.or_else(|| extra.pointer("/message/usage")).or_else(|| extra.get("usage"));
     let input_tokens = usage_block.and_then(|u| read_nonneg_i64(u, &["input_tokens"]));
     let thinking_tokens =
         usage_block.and_then(|u| read_nonneg_i64(u, &["thinking_tokens", "reasoning_tokens"]));
@@ -378,13 +388,21 @@ fn codex_tool_call_count(extra: &Value) -> u32 {
     let entry_type = extra.get("type").and_then(Value::as_str);
     let payload = extra.get("payload");
     let payload_type = payload.and_then(|p| p.get("type")).and_then(Value::as_str);
-    if matches!(
-        (entry_type, payload_type),
-        (
-            Some("response_item"),
-            Some("function_call" | "custom_tool_call")
-        ) | (Some("event_msg"), Some("tool_call"))
-    ) || matches!(entry_type, Some("function_call" | "custom_tool_call"))
+    let is_call = |kind| {
+        matches!(
+            kind,
+            Some(
+                "function_call"
+                    | "custom_tool_call"
+                    | "web_search_call"
+                    | "local_shell_call"
+                    | "tool_search_call"
+            )
+        )
+    };
+    if (entry_type == Some("response_item") && is_call(payload_type))
+        || (entry_type == Some("event_msg") && payload_type == Some("tool_call"))
+        || is_call(entry_type)
     {
         return 1;
     }
@@ -429,25 +447,32 @@ pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
         }
     }
 
-    if !fields.has_any_counts() && extra.get("type").and_then(Value::as_str) == Some("event_msg") {
-        if let Some(payload) = extra.get("payload") {
-            if payload.get("type").and_then(Value::as_str) == Some("token_count") {
-                // Real rollouts nest per-turn usage at info.last_token_usage
-                // (info.total_token_usage is cumulative — never attach it).
-                let usage_block = payload.pointer("/info/last_token_usage").unwrap_or(payload);
-                let fallback = read_codex_usage_block(usage_block);
-                if fields.service_tier.is_none() {
-                    fields.service_tier = fallback.service_tier;
-                }
-                fields.input_tokens = fallback.input_tokens;
-                fields.uncached_input_tokens = fallback.uncached_input_tokens;
-                fields.output_tokens = fallback.output_tokens;
-                fields.cache_read_tokens = fallback.cache_read_tokens;
-                fields.cache_creation_tokens = fallback.cache_creation_tokens;
-                fields.thinking_tokens = fallback.thinking_tokens;
-                if fields.has_any_counts() {
-                    data_source = TokenDataSource::Api;
-                }
+    if !fields.has_any_counts() {
+        let fallback_block = match extra.get("type").and_then(Value::as_str) {
+            Some("event_msg")
+                if extra.pointer("/payload/type").and_then(Value::as_str)
+                    == Some("token_count") =>
+            {
+                extra
+                    .get("payload")
+                    .map(|payload| payload.pointer("/info/last_token_usage").unwrap_or(payload))
+            }
+            Some("token_usage_record") => extra.pointer("/payload/usage"),
+            _ => None,
+        };
+        if let Some(usage_block) = fallback_block {
+            let fallback = read_codex_usage_block(usage_block);
+            if fields.service_tier.is_none() {
+                fields.service_tier = fallback.service_tier;
+            }
+            fields.input_tokens = fallback.input_tokens;
+            fields.uncached_input_tokens = fallback.uncached_input_tokens;
+            fields.output_tokens = fallback.output_tokens;
+            fields.cache_read_tokens = fallback.cache_read_tokens;
+            fields.cache_creation_tokens = fallback.cache_creation_tokens;
+            fields.thinking_tokens = fallback.thinking_tokens;
+            if fields.has_any_counts() {
+                data_source = TokenDataSource::Api;
             }
         }
     }
@@ -480,12 +505,16 @@ pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
         .or_else(|| read_nonempty_str(extra.pointer("/payload/service_tier")))
         .or_else(|| read_nonempty_str(extra.pointer("/response/service_tier")));
 
-    let model_name = extra
-        .get("model")
-        .or_else(|| extra.pointer("/cass/model"))
-        .or_else(|| extra.pointer("/response/model"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let model_name = first_nonblank_string(
+        extra,
+        &["/model", "/cass/model", "/response/model"],
+    )
+    .or_else(|| {
+        (extra.get("type").and_then(Value::as_str) == Some("token_usage_record"))
+            .then(|| first_nonblank_string(extra, &["/payload/model"]))
+            .flatten()
+    })
+    .map(String::from);
 
     let provider = model_name
         .as_deref()
@@ -553,7 +582,7 @@ fn extract_gemini_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
         tool_call_count,
         ..Default::default()
     };
-    if role != "assistant" {
+    if !matches!(role, "assistant" | "agent") {
         return extracted;
     }
 
@@ -777,8 +806,8 @@ fn extract_opencode_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
 
     if let Some(tokens) = extra
         .get("tokens")
-        .or_else(|| extra.get("usage"))
         .filter(|v| v.is_object())
+        .or_else(|| extra.get("usage").filter(|v| v.is_object()))
     {
         let read_nonneg = |ptr: &str| {
             tokens

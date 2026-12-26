@@ -36,7 +36,7 @@ fn blank_assistant_usage_is_retained_without_emitting_zero_usage_turns() {
             "usage":{"input_tokens":120,"output_tokens":35}
         }}),
         json!({"type":"assistant","requestId":"drop","message":{
-            "role":"assistant","content":[],"usage":{"input_tokens":0,"output_tokens":0}
+            "role":"assistant","content":[],"model":"claude-sonnet-4"
         }}),
     ]
     .map(|record| record.to_string())

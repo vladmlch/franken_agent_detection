@@ -46,6 +46,9 @@ const MAX_FAILURE_SAMPLES: usize = 8;
 /// in a bounded summary naming failed paths so downstream recovery logic can
 /// still downcast `std::io::Error` while the host keeps the watermark and
 /// retries.
+/// Compatibility alias for upstream `SourceReadFailures`.
+pub type SourceReadFailures = ScanFailures;
+
 pub struct ScanFailures {
     connector: &'static str,
     source_kind: &'static str,

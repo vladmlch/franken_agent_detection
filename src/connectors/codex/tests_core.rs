@@ -18,14 +18,13 @@ use crate::connectors::token_extraction::{TokenDataSource, extract_codex_tokens}
 #[test]
 fn new_creates_connector() {
     let connector = CodexConnector::new();
-    // Just verify it doesn't panic - struct has no fields
-    let _ = connector;
+    assert!(connector.incomplete_tail_recovery.is_none());
 }
 
 #[test]
 fn default_creates_connector() {
-    let connector = CodexConnector;
-    let _ = connector;
+    let connector = CodexConnector::default();
+    assert!(connector.incomplete_tail_recovery.is_none());
 }
 
 // =====================================================

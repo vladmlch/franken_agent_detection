@@ -444,9 +444,15 @@ impl CodexConnector {
 
 pub(super) fn scan_codex_with_callback(
     ctx: &ScanContext,
+    incomplete_tail_recovery: Option<fn(&Path) -> bool>,
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
 ) -> Result<()> {
-    scan_codex_with_hooks(ctx, &mut SourceScanHooks::default(), on_conversation)
+    scan_codex_with_hooks(
+        ctx,
+        &mut SourceScanHooks::default(),
+        incomplete_tail_recovery,
+        on_conversation,
+    )
 }
 
 pub(super) struct MergedThread {
@@ -457,7 +463,11 @@ pub(super) struct MergedThread {
     subagent: Option<SubagentEvidence>,
 }
 
-fn merge_thread_segments(thread: &segments::Thread, ctx: &ScanContext) -> Result<MergedThread> {
+fn merge_thread_segments(
+    thread: &segments::Thread,
+    ctx: &ScanContext,
+    incomplete_tail_recovery: Option<fn(&Path) -> bool>,
+) -> Result<MergedThread> {
     let mut messages = Vec::new();
     let mut started_at = None;
     let mut ended_at = None;
@@ -471,7 +481,7 @@ fn merge_thread_segments(thread: &segments::Thread, ctx: &ScanContext) -> Result
         let Some(segment_format) = RolloutFormat::of(&segment.path) else {
             continue;
         };
-        let Some(parsed) = parse_rollout_segment(&segment.path, segment_format, ctx)? else {
+        let Some(parsed) = parse_rollout_segment(&segment.path, segment_format, ctx, incomplete_tail_recovery)? else {
             continue;
         };
         messages.extend(parsed.messages);
@@ -502,6 +512,7 @@ fn merge_thread_segments(thread: &segments::Thread, ctx: &ScanContext) -> Result
 pub(super) fn scan_codex_with_hooks(
     ctx: &ScanContext,
     hooks: &mut SourceScanHooks<'_>,
+    incomplete_tail_recovery: Option<fn(&Path) -> bool>,
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
 ) -> Result<()> {
     let excluded_paths = CodexScanExclusions::from_env()?;
@@ -566,7 +577,7 @@ pub(super) fn scan_codex_with_hooks(
             &identity_segment.sessions_dir,
         );
 
-        let merged = match merge_thread_segments(&thread, ctx) {
+        let merged = match merge_thread_segments(&thread, ctx, incomplete_tail_recovery) {
             Ok(merged) => merged,
             Err(error) => {
                 failures.record(&identity_segment.path, error);

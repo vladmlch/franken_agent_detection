@@ -7,7 +7,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::ClaudeCodeConnector;
-use super::parse::{ClaudeFlavor, parse_claude_records};
+use super::parse::{ClaudeFlavor, parse_claude_records, usage_only_extra};
 use super::retained_content;
 use crate::connectors::scan::{
     DiscoveredSourceFile, ScanContext, ScanRoot, SourceCompletion, SourceScanHooks,
@@ -310,11 +310,12 @@ pub(super) fn scan_claude_with_readers<R: BufRead>(
                     };
 
                     let content_val = item.get("content").or_else(|| item.get("text"));
-                    let content_str = content_val
+                    let mut content_str = content_val
                         .map(retained_content::flatten_claude_content)
                         .unwrap_or_default();
+                    let usage_extra = usage_only_extra(item, role, &mut content_str);
 
-                    if content_str.trim().is_empty() {
+                    if content_str.trim().is_empty() && usage_extra.is_none() {
                         continue;
                     }
 
@@ -328,7 +329,7 @@ pub(super) fn scan_claude_with_readers<R: BufRead>(
                         author: None,
                         created_at: created,
                         content: content_str,
-                        extra: item.clone(),
+                        extra: usage_extra.unwrap_or_else(|| item.clone()),
                         invocations,
                         snippets: Vec::new(),
                     });

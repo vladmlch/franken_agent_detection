@@ -260,9 +260,13 @@ fn large_sessions_keep_full_extras_and_the_stream_or_turn_identity_needed_for_pa
     // layer used to leave behind.
     for message in &conversations[0].messages {
         assert!(message.extra.get("payload").is_some());
+        let mut raw_extra = message.extra.clone();
+        if let Some(obj) = raw_extra.as_object_mut() {
+            obj.remove("cass");
+        }
         assert!(
-            records.contains(&message.extra),
-            "extra must be a verbatim source record: {}",
+            records.contains(&raw_extra),
+            "extra must be a verbatim source record (ignoring cass metadata): {}",
             message.extra
         );
     }

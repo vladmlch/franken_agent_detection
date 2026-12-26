@@ -131,6 +131,9 @@ impl CodexConnector {
                     *cass = Value::Object(serde_json::Map::new());
                 }
 
+                if cass.get("usage_response_id").is_some() {
+                    return;
+                }
                 if let Some(cass_obj) = cass.as_object_mut() {
                     // Multiple token_count events for the same assistant turn:
                     // deterministic rule = last write wins.
@@ -231,6 +234,7 @@ pub(super) fn parse_rollout_segment(
     path: &Path,
     format: RolloutFormat,
     ctx: &ScanContext,
+    incomplete_tail_recovery: Option<fn(&Path) -> bool>,
 ) -> Result<Option<ParsedSegment>> {
     let mut messages = Vec::new();
     let mut started_at = None;
@@ -241,6 +245,7 @@ pub(super) fn parse_rollout_segment(
     // Capture stream/turn identity before the records normalize.
     let mut user_prompts = user_prompts::UserPrompts::default();
     let mut token_count_tracker = token_usage_accumulation::TokenCountTracker::default();
+    let mut native_history = super::completed_items::NativeHistory::default();
 
     if matches!(
         format,
@@ -250,14 +255,21 @@ pub(super) fn parse_rollout_segment(
             path,
             format == RolloutFormat::CompressedJsonl,
             ctx.progress_tick.as_deref(),
-        )?;
+        )?
+        .with_incomplete_tail_recovery(incomplete_tail_recovery);
 
         // Accumulate privately until the complete opened snapshot is validated.
         while let Some((line_idx, val)) = reader.next_record()? {
             let entry_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
             let created = val.get("timestamp").and_then(parse_timestamp);
+            let identity = native_history.observe(&val);
+            let next_message = messages.len();
 
             match entry_type {
+                "token_usage_record" => {
+                    native_history.attach_usage(&val, created, &mut messages);
+                    update_time_bounds(&mut started_at, &mut ended_at, created);
+                }
                 "session_meta" => {
                     if let Some(payload) = val.get("payload").filter(|v| v.is_object()) {
                         session_cwd = payload
@@ -277,6 +289,17 @@ pub(super) fn parse_rollout_segment(
                         let payload_type = payload.get("type").and_then(|v| v.as_str());
 
                         match payload_type {
+                            Some(
+                                "web_search_call"
+                                | "local_shell_call"
+                                | "tool_search_call"
+                                | "tool_search_output",
+                            ) => {
+                                if let Some(message) = super::response_items::parse(&val, created) {
+                                    update_time_bounds(&mut started_at, &mut ended_at, created);
+                                    messages.push(message);
+                                }
+                            }
                             // Modern Codex encodes tool calls as
                             // `response_item` entries rather than
                             // `event_msg`/`tool_call`. `function_call`
@@ -418,7 +441,7 @@ pub(super) fn parse_rollout_segment(
                                         messages.len(),
                                         &content_str,
                                         created,
-                                        payload.get("turn_id").and_then(Value::as_str),
+                                        identity.turn_id.as_deref(),
                                     );
                                 }
                                 let mut invocations = payload
@@ -445,6 +468,26 @@ pub(super) fn parse_rollout_segment(
                         let event_type = payload.get("type").and_then(|v| v.as_str());
 
                         match event_type {
+                            Some("item_completed") => {
+                                for message in super::completed_items::parse(&val, created) {
+                                    if message.role == "user" {
+                                        user_prompts.observe(
+                                            user_prompts::Stream::Event,
+                                            line_idx,
+                                            messages.len(),
+                                            &message.content,
+                                            created,
+                                            identity.turn_id.as_deref(),
+                                        );
+                                    }
+                                    update_time_bounds(
+                                        &mut started_at,
+                                        &mut ended_at,
+                                        message.created_at,
+                                    );
+                                    messages.push(message);
+                                }
+                            }
                             Some("user_message") => {
                                 let text = payload
                                     .get("message")
@@ -458,7 +501,7 @@ pub(super) fn parse_rollout_segment(
                                         messages.len(),
                                         text,
                                         created,
-                                        payload.get("turn_id").and_then(Value::as_str),
+                                        identity.turn_id.as_deref(),
                                     );
                                     messages.push(NormalizedMessage {
                                         idx: 0,
@@ -562,8 +605,13 @@ pub(super) fn parse_rollout_segment(
                 }
                 _ => {}
             }
+            for (offset, message) in messages[next_message..].iter_mut().enumerate() {
+                identity.annotate(message);
+                native_history.observe_message(next_message + offset, message);
+            }
         }
         user_prompts.finish(&mut messages);
+        super::completed_items::coalesce(&mut messages);
     } else {
         // Legacy single-file rollouts can be huge; enforce the
         // project's 100MB scan cap (chatgpt policy).

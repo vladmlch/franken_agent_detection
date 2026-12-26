@@ -346,7 +346,7 @@ impl OpenCodeConnector {
             if path_is_excluded(&root.path, excluded_paths) {
                 continue;
             }
-            if !root.path.is_file() {
+            if !root.path.is_file() || !super::sqlite::can_discover_database(&root.path) {
                 continue;
             }
             let canonical = std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());

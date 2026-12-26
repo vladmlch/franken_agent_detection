@@ -4,6 +4,7 @@
 
 pub mod path_trie;
 pub mod scan;
+pub mod source_read;
 
 pub use path_trie::PathTrie;
 pub use scan::*;

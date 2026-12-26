@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use super::ClaudeCodeConnector;
 use super::generated_title;
 use super::retained_content;
-use crate::connectors::jsonl::JsonlLines;
+use crate::connectors::jsonl::{JsonlLines, parse_jsonl_line};
 use crate::connectors::{
     extract_invocations_from_content_blocks, flatten_content, parse_timestamp,
     unwrap_skill_invocations,
@@ -175,19 +175,16 @@ pub fn parse_claude_records<R: BufRead>(
         }
     }
 
-    for line_res in JsonlLines::new(reader) {
-        let line = match line_res {
-            Ok(line) => line,
-            Err(error) => return Err(anyhow::Error::new(error)),
+    for value_res in JsonlLines::new(reader).flat_map(|line_res| {
+        let (records, error) = match line_res {
+            Ok(line) => (Some(parse_jsonl_line(&line)), None),
+            Err(error) => (None, Some(error)),
         };
-        if line.trim().is_empty() {
-            continue;
-        }
-        // Strip a UTF-8 BOM so the first record (often
-        // session_meta or the first prompt) is not silently lost.
-        let line = line.trim_start_matches('\u{feff}');
-        let Ok(val) = serde_json::from_str::<Value>(line) else {
-            continue;
+        records.into_iter().flatten().map(Ok).chain(error.map(Err))
+    }) {
+        let val = match value_res {
+            Ok(val) => val,
+            Err(error) => return Err(anyhow::Error::new(error)),
         };
 
         if workspace.is_none() {
@@ -367,13 +364,13 @@ pub fn parse_claude_records<R: BufRead>(
             }
         }
 
+        let mut content_str = content_str;
+        let usage_only_extra = (flavor == ClaudeFlavor::Claude)
+            .then(|| usage_only_extra(&val, role, &mut content_str))
+            .flatten();
         // Only Claude Code runs `ClaudeReplyUsageDedup` in downstream hosts;
         // retaining empty usage-only chunks for Qoder risks double-counting.
-        if content_str.trim().is_empty()
-            && !(flavor == ClaudeFlavor::Claude
-                && role == "assistant"
-                && has_nonzero_message_usage(&val))
-        {
+        if content_str.trim().is_empty() && usage_only_extra.is_none() {
             continue;
         }
 
@@ -399,7 +396,7 @@ pub fn parse_claude_records<R: BufRead>(
             author,
             created_at: created,
             content: content_str,
-            extra: val,
+            extra: usage_only_extra.unwrap_or(val),
             invocations,
             snippets: Vec::new(),
         });
@@ -478,23 +475,33 @@ pub fn parse_claude_records<R: BufRead>(
     }))
 }
 
-fn has_nonzero_message_usage(value: &Value) -> bool {
-    let Some(usage) = value.pointer("/message/usage") else {
-        return false;
-    };
-    [
-        "input_tokens",
-        "output_tokens",
-        "cache_read_input_tokens",
-        "cache_creation_input_tokens",
-        "cache_read_tokens",
-        "cache_creation_tokens",
-    ]
-    .into_iter()
-    .any(|key| {
-        usage
-            .get(key)
-            .and_then(Value::as_i64)
-            .is_some_and(|count| count > 0)
-    })
+/// Empty or opaque-only assistant replies can still account for an API call,
+/// including aborted calls, explicit-zero counts and later counter corrections.
+pub(super) fn usage_only_extra(raw: &Value, role: &str, content: &mut String) -> Option<Value> {
+    let has_counts = crate::connectors::token_extraction::extract_claude_code_tokens(raw)
+        .has_token_data()
+        || raw.get("usage").is_some_and(|u| {
+            [
+                "input_tokens",
+                "output_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_tokens",
+                "cache_creation_tokens",
+                "thinking_tokens",
+                "reasoning_tokens",
+            ]
+            .into_iter()
+            .any(|key| u.get(key).and_then(Value::as_i64).is_some_and(|n| n >= 0))
+        });
+    if role != "assistant" || !content.trim().is_empty() || !has_counts {
+        return None;
+    }
+    content.clear();
+    let mut extra = raw.clone();
+    if !extra.get("cass").is_some_and(Value::is_object) {
+        extra["cass"] = Value::Object(Map::new());
+    }
+    extra["cass"]["usage_only"] = Value::Bool(true);
+    Some(extra)
 }

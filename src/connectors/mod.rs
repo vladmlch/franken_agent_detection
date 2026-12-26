@@ -12,7 +12,7 @@ pub mod cursor;
 pub mod devin;
 pub mod gemini;
 pub(crate) mod json_stream;
-pub(crate) mod jsonl;
+pub mod jsonl;
 #[cfg(feature = "opencode")]
 pub mod opencode;
 pub mod qoder;
@@ -22,6 +22,7 @@ pub mod qwen;
 // cannot be read fails the scan instead of hiding.
 pub(crate) mod checked_scan;
 pub(crate) mod sqlite_dependencies;
+pub mod usage_summary;
 pub mod utils;
 pub mod workspace_cache;
 
@@ -48,6 +49,9 @@ pub use franken_agent_token_usage::{
 pub use utils::{
     extract_invocations_from_content_blocks, file_modified_since, flatten_content, parse_timestamp,
     percent_decode_utf8, unwrap_skill_invocations,
+};
+pub use usage_summary::{
+    ConversationTokenUsage, TokenTotals, TokenUsageOverflow, summarize_conversation_usage,
 };
 pub use workspace_cache::WorkspaceCache;
 

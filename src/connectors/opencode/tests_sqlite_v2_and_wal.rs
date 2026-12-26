@@ -28,10 +28,11 @@ use tempfile::TempDir;
 use super::OpenCodeConnector;
 use super::models::{PartInfo, ToolState, ToolStateError};
 use super::parts::{assemble_content_from_parts, extract_invocations_from_parts};
-use super::sqlite::{v2_message_content, v2_message_invocations};
+use super::sqlite::{can_discover_database, v2_message_content, v2_message_invocations};
 use super::tests_support::{
-    add_opencode_v2_tables, create_opencode_storage, create_test_sqlite_db, insert_v1_text_message,
-    insert_v2_message, insert_v2_session, open_test_connection, remote_scan_context, write_message,
+    add_opencode_v2_parts, add_opencode_v2_tables, add_unsequenced_session_message,
+    create_opencode_storage, create_test_sqlite_db, insert_v1_text_message, insert_v2_message,
+    insert_v2_part, insert_v2_session, open_test_connection, remote_scan_context, write_message,
     write_part, write_session,
 };
 use crate::connectors::Connector;
@@ -1423,4 +1424,562 @@ fn same_sqlite_session_id_in_independent_remote_stores_does_not_shadow_either_st
             "missing sqlite transcript containing {text}"
         );
     }
+}
+
+// =====================================================
+// OpenCode 2.4 session_part & #601 schema inspection tests
+// =====================================================
+
+#[test]
+fn sqlite_v2_session_parts_restore_assistant_content_invocations_and_usage() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("opencode.db");
+    add_opencode_v2_tables(&db_path, true);
+    let conn = open_test_connection(&db_path);
+    add_opencode_v2_parts(&conn);
+    insert_v2_session(&conn, "ses_parts", "OpenCode 2.4.4", 1_700_000_100_000);
+    let tokens =
+        json!({"input":15539,"output":62,"reasoning":7,"cache":{"read":2048,"write":13}});
+    insert_v2_message(
+        &conn,
+        "ses_parts",
+        3,
+        "assistant",
+        &json!({
+            "content": [], "agent": "build", "finish": "tool-calls", "cost": 0.0015,
+            "time": {"created": 1700000002409_i64, "completed": 1700000003917_i64},
+            "model": {"id": "provider/model-id", "providerID": "openrouter", "variant": "high"},
+            "tokens": tokens
+        })
+        .to_string(),
+    );
+    insert_v2_message(
+        &conn,
+        "ses_parts",
+        1,
+        "user",
+        r#"{"text":"check the build"}"#,
+    );
+    insert_v2_message(
+        &conn,
+        "ses_parts",
+        2,
+        "synthetic",
+        r#"{"text":"attached context"}"#,
+    );
+    // Neither insertion order, lexicographic ordinal order nor timestamps
+    // describe the assistant's part order after the session_part migration.
+    insert_v2_part(
+        &conn,
+        "ses_parts",
+        3,
+        12,
+        json!({"type":"text","text":"build verified"}),
+    );
+    insert_v2_part(
+        &conn,
+        "ses_parts",
+        3,
+        2,
+        json!({"type":"reasoning","text":"inspect first"}),
+    );
+    insert_v2_part(
+        &conn,
+        "ses_parts",
+        3,
+        7,
+        json!({"type":"tool","id":"call_build","name":"execute","executed":false,
+            "state":{"status":"completed","input":{"command":"cargo test"},
+            "content":[{"type":"text","text":"tests passed"},{"type":"file","uri":"file:///report.png"}]}}),
+    );
+    drop(conn);
+
+    let convs = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap();
+    assert_eq!(convs.len(), 1);
+    let messages = &convs[0].messages;
+    assert_eq!(messages.len(), 3, "assistant parts must not disappear");
+    assert_eq!(messages[0].content, "check the build");
+    assert_eq!(messages[1].content, "attached context");
+    assert_eq!(messages[1].role, "user");
+    let assistant = &messages[2];
+    assert_eq!(assistant.idx, 2);
+    assert_eq!(assistant.role, "assistant");
+    assert_eq!(assistant.author.as_deref(), Some("provider/model-id"));
+    assert_eq!(assistant.created_at, Some(1_700_000_002_409));
+    assert_eq!(
+        assistant.content,
+        "[Reasoning]\ninspect first\n\n[Tool Output]\ntests passed\n\nbuild verified"
+    );
+    assert_eq!(assistant.extra["message_id"], "msg_ses_parts_3");
+    assert_eq!(assistant.extra["seq"], 3);
+    assert_eq!(assistant.extra["modelID"], "provider/model-id");
+    assert_eq!(assistant.extra["providerID"], "openrouter");
+    assert_eq!(assistant.extra["tokens"], tokens);
+    assert_eq!(assistant.extra["cass"]["tool_call_count"], 1);
+    assert_eq!(assistant.extra["parts"].as_array().unwrap().len(), 3);
+    assert_eq!(assistant.invocations.len(), 1);
+    assert_eq!(assistant.invocations[0].name, "execute");
+    assert_eq!(
+        assistant.invocations[0].call_id.as_deref(),
+        Some("call_build")
+    );
+    assert_eq!(
+        assistant.invocations[0].arguments,
+        Some(json!({"command":"cargo test"}))
+    );
+}
+
+#[test]
+fn sqlite_v2_session_parts_append_inline_after_ordered_parts() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("opencode.db");
+    add_opencode_v2_tables(&db_path, true);
+    let conn = open_test_connection(&db_path);
+    add_opencode_v2_parts(&conn);
+    insert_v2_session(
+        &conn,
+        "ses_hybrid",
+        "Downgraded then upgraded",
+        1_700_000_100_000,
+    );
+    insert_v2_message(
+        &conn,
+        "ses_hybrid",
+        1,
+        "assistant",
+        &json!({
+            "content": [
+                {"type":"text", "text":"inline continuation"},
+                {"type":"tool", "id":"call_inline", "name":"write",
+                 "state":{"status":"completed", "input":{"path":"inline.txt"},
+                          "content":[{"type":"text", "text":"inline output"}]}}
+            ],
+            "tokens":{"input":21, "output":9}
+        })
+        .to_string(),
+    );
+    insert_v2_part(
+        &conn,
+        "ses_hybrid",
+        1,
+        12,
+        json!({"type":"text", "text":"stored end"}),
+    );
+    insert_v2_part(
+        &conn,
+        "ses_hybrid",
+        1,
+        2,
+        json!({"type":"reasoning", "text":"stored start"}),
+    );
+    insert_v2_part(
+        &conn,
+        "ses_hybrid",
+        1,
+        7,
+        json!({"type":"tool", "id":"call_split", "name":"read",
+               "state":{"status":"completed", "input":{"path":"split.txt"},
+                        "content":[{"type":"text", "text":"stored output"}]}}),
+    );
+    drop(conn);
+
+    let convs = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap();
+    assert_eq!(convs.len(), 1);
+    assert_eq!(convs[0].messages.len(), 1);
+    let message = &convs[0].messages[0];
+    assert_eq!(
+        message.content,
+        "[Reasoning]\nstored start\n\n[Tool Output]\nstored output\n\nstored end\n\ninline continuation\n\n[Tool Output]\ninline output"
+    );
+    assert_eq!(message.extra["tokens"], json!({"input":21, "output":9}));
+    assert_eq!(message.extra["cass"]["tool_call_count"], 2);
+    assert_eq!(message.extra["parts"].as_array().unwrap().len(), 5);
+    assert_eq!(message.invocations.len(), 2);
+    assert_eq!(
+        message.invocations[0].call_id.as_deref(),
+        Some("call_split")
+    );
+    assert_eq!(
+        message.invocations[0].arguments,
+        Some(json!({"path":"split.txt"}))
+    );
+    assert_eq!(
+        message.invocations[1].call_id.as_deref(),
+        Some("call_inline")
+    );
+    assert_eq!(
+        message.invocations[1].arguments,
+        Some(json!({"path":"inline.txt"}))
+    );
+}
+
+#[test]
+fn sqlite_v2_session_parts_preserve_tool_errors_with_optional_output() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("opencode.db");
+    add_opencode_v2_tables(&db_path, true);
+    let conn = open_test_connection(&db_path);
+    add_opencode_v2_parts(&conn);
+    insert_v2_session(&conn, "ses_errors", "Failed tools", 1_700_000_100_000);
+    for seq in [1, 2] {
+        insert_v2_message(&conn, "ses_errors", seq, "assistant", r#"{"content":[]}"#);
+        let mut state = json!({
+            "status":"error", "input":{"path":"missing.txt"},
+            "error":{"type":"UnknownError", "message":format!("tool failure {seq}")}
+        });
+        if seq == 2 {
+            state["content"] = json!([
+                {"type":"text", "text":"partial output"},
+                {"type":"file", "uri":"file:///partial.png"}
+            ]);
+        }
+        insert_v2_part(
+            &conn,
+            "ses_errors",
+            seq,
+            0,
+            json!({"type":"tool", "id":format!("call_{seq}"), "name":"read", "state":state}),
+        );
+    }
+    drop(conn);
+
+    let convs = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap();
+    assert_eq!(convs.len(), 1);
+    let messages = &convs[0].messages;
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].content, "[Tool Error]\ntool failure 1");
+    assert_eq!(
+        messages[1].content,
+        "[Tool Output]\npartial output\n\n[Tool Error]\ntool failure 2"
+    );
+    for (index, message) in messages.iter().enumerate() {
+        assert_eq!(message.role, "assistant");
+        assert_eq!(message.invocations.len(), 1);
+        assert_eq!(
+            message.invocations[0].call_id,
+            Some(format!("call_{}", index + 1))
+        );
+        assert_eq!(
+            message.invocations[0].arguments,
+            Some(json!({"path":"missing.txt"}))
+        );
+    }
+}
+
+#[test]
+fn sqlite_v2_session_parts_require_only_message_ordinal_and_data_columns() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("opencode.db");
+    add_opencode_v2_tables(&db_path, true);
+    let conn = open_test_connection(&db_path);
+    conn.execute_batch("CREATE TABLE session_part (message_id TEXT, ordinal INTEGER, data TEXT);")
+        .unwrap();
+    insert_v2_session(&conn, "ses_minimal", "Minimal parts", 1_700_000_100_000);
+    insert_v2_message(&conn, "ses_minimal", 1, "assistant", r#"{"content":[]}"#);
+    conn.execute(
+        "INSERT INTO session_part VALUES ('msg_ses_minimal_1', 0, '{\"type\":\"text\",\"text\":\"minimal schema answer\"}')",
+    )
+    .unwrap();
+    drop(conn);
+
+    let convs = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap();
+    assert_eq!(convs.len(), 1);
+    assert_eq!(convs[0].messages[0].content, "minimal schema answer");
+}
+
+#[test]
+fn sqlite_v2_session_parts_skip_malformed_json_but_propagate_read_errors() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("opencode.db");
+    add_opencode_v2_tables(&db_path, true);
+    let conn = open_test_connection(&db_path);
+    add_opencode_v2_parts(&conn);
+    insert_v2_session(&conn, "ses_bad_part", "One bad part", 1_700_000_100_000);
+    insert_v2_message(
+        &conn,
+        "ses_bad_part",
+        1,
+        "assistant",
+        r#"{"content":[{"type":"text","text":"inline tail"}]}"#,
+    );
+    insert_v2_part(
+        &conn,
+        "ses_bad_part",
+        1,
+        0,
+        json!({"type":"text","text":"bad"}),
+    );
+    insert_v2_part(
+        &conn,
+        "ses_bad_part",
+        1,
+        1,
+        json!({"type":"text","text":"kept after bad part"}),
+    );
+    conn.execute("UPDATE session_part SET data='{broken' WHERE ordinal=0")
+        .unwrap();
+    drop(conn);
+
+    let convs = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap();
+    assert_eq!(convs.len(), 1);
+    assert_eq!(
+        convs[0].messages[0].content,
+        "kept after bad part\n\ninline tail"
+    );
+
+    let conn = open_test_connection(&db_path);
+    conn.execute("UPDATE session_part SET data=x'80' WHERE ordinal=0")
+        .unwrap();
+    drop(conn);
+    let error = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap_err();
+    assert!(format!("{error:#}").contains("session_part"));
+}
+
+#[test]
+fn sqlite_v2_session_parts_do_not_read_unselected_sessions() {
+    use std::collections::HashSet;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("opencode.db");
+    add_opencode_v2_tables(&db_path, true);
+    let conn = open_test_connection(&db_path);
+    add_opencode_v2_parts(&conn);
+    for (id, updated) in [
+        ("ses_old", 1_600_000_000_000),
+        ("ses_new", 1_700_000_100_000),
+    ] {
+        insert_v2_session(&conn, id, id, updated);
+        insert_v2_message(&conn, id, 1, "assistant", r#"{"content":[]}"#);
+        insert_v2_part(&conn, id, 1, 0, json!({"type":"text","text":id}));
+    }
+    conn.execute("UPDATE session_part SET data=x'80' WHERE session_id='ses_old'")
+        .unwrap();
+    let selected = HashSet::from(["ses_new".to_string()]);
+    let messages = OpenCodeConnector::load_sqlite_v2_messages_by_session(
+        &conn,
+        true,
+        Some(&selected),
+        None,
+    )
+    .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages["ses_new"][0].content, "ses_new");
+    assert!(
+        OpenCodeConnector::load_sqlite_v2_messages_by_session(
+            &conn,
+            true,
+            Some(&HashSet::new()),
+            None
+        )
+        .unwrap()
+        .is_empty()
+    );
+    drop(conn);
+
+    let convs = OpenCodeConnector::extract_from_sqlite(&db_path, Some(1_700_000_000_000), None)
+        .unwrap();
+    assert_eq!(convs.len(), 1);
+    assert_eq!(convs[0].external_id.as_deref(), Some("ses_new"));
+    assert_eq!(convs[0].messages[0].content, "ses_new");
+    assert!(OpenCodeConnector::extract_from_sqlite(&db_path, None, None).is_err());
+}
+
+#[test]
+fn sqlite_v2_session_parts_chunk_large_conversations() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("opencode.db");
+    add_opencode_v2_tables(&db_path, true);
+    let conn = open_test_connection(&db_path);
+    add_opencode_v2_parts(&conn);
+    conn.execute("BEGIN").unwrap();
+    insert_v2_session(&conn, "ses_large", "Chunked parts", 1_700_000_100_000);
+    for seq in 0..=800_i64 {
+        insert_v2_message(&conn, "ses_large", seq, "assistant", r#"{"content":[]}"#);
+        insert_v2_part(
+            &conn,
+            "ses_large",
+            seq,
+            0,
+            json!({"type":"text","text":format!("answer {seq}")}),
+        );
+    }
+    conn.execute("COMMIT").unwrap();
+    drop(conn);
+
+    let convs = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap();
+    assert_eq!(convs.len(), 1);
+    let messages = &convs[0].messages;
+    assert_eq!(messages.len(), 801);
+    for (index, message) in messages.iter().enumerate() {
+        assert_eq!(message.content, format!("answer {index}"));
+        assert_eq!(message.idx, i64::try_from(index).unwrap());
+    }
+}
+
+#[test]
+fn sqlite_v2_session_parts_migration_reads_one_committed_snapshot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("opencode.db");
+    add_opencode_v2_tables(&db_path, true);
+    let conn = open_test_connection(&db_path);
+    let mode: String = conn
+        .query_row_map("PRAGMA journal_mode=WAL", &[], |row| row.get_typed(0))
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+    add_opencode_v2_parts(&conn);
+    insert_v2_session(
+        &conn,
+        "ses_migration",
+        "Concurrent migration",
+        1_700_000_100_000,
+    );
+    let inline = vec![
+        json!({"type":"text", "text":"before migration"}),
+        json!({"type":"tool", "id":"call_migrated", "name":"read",
+               "state":{"status":"pending", "input":{"path":"file.txt"}}}),
+    ];
+    insert_v2_message(
+        &conn,
+        "ses_migration",
+        1,
+        "assistant",
+        &json!({"content":inline, "model":{"id":"old-model"},
+                "tokens":{"input":11, "output":3}})
+        .to_string(),
+    );
+    drop(conn);
+
+    let ticks = AtomicUsize::new(0);
+    let tick = || {
+        if ticks.fetch_add(1, Ordering::SeqCst) != 0 {
+            return;
+        }
+        let writer = open_test_connection(&db_path);
+        writer.execute("BEGIN IMMEDIATE").unwrap();
+        for (ordinal, item) in inline.iter().enumerate() {
+            insert_v2_part(
+                &writer,
+                "ses_migration",
+                1,
+                i64::try_from(ordinal).unwrap(),
+                item.clone(),
+            );
+        }
+        insert_v2_part(
+            &writer,
+            "ses_migration",
+            1,
+            2,
+            json!({"type":"text", "text":"after migration"}),
+        );
+        writer
+            .execute_compat(
+                "UPDATE session_message SET data=?1 WHERE id='msg_ses_migration_1'",
+                params![
+                    json!({"content":[], "model":{"id":"new-model"},
+                           "tokens":{"input":31, "output":7}})
+                    .to_string()
+                ],
+            )
+            .unwrap();
+        writer.execute("COMMIT").unwrap();
+    };
+
+    let snapshot = OpenCodeConnector::extract_from_sqlite(&db_path, None, Some(&tick)).unwrap();
+    assert!(ticks.load(Ordering::SeqCst) >= 1);
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].messages.len(), 1);
+    let before = &snapshot[0].messages[0];
+    assert_eq!(before.content, "before migration");
+    assert_eq!(before.author.as_deref(), Some("old-model"));
+    assert_eq!(before.extra["tokens"], json!({"input":11, "output":3}));
+    assert_eq!(
+        before.invocations.len(),
+        1,
+        "a concurrent migration must not duplicate calls"
+    );
+    assert_eq!(
+        before.invocations[0].call_id.as_deref(),
+        Some("call_migrated")
+    );
+
+    let refreshed = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap();
+    let after = &refreshed[0].messages[0];
+    assert_eq!(after.content, "before migration\n\nafter migration");
+    assert_eq!(after.author.as_deref(), Some("new-model"));
+    assert_eq!(after.extra["tokens"], json!({"input":31, "output":7}));
+    assert_eq!(after.invocations.len(), 1);
+    assert_eq!(
+        after.invocations[0].call_id.as_deref(),
+        Some("call_migrated")
+    );
+}
+
+#[test]
+fn sqlite_v1_unsequenced_session_message_uses_legacy_transcript() {
+    let dir = TempDir::new().unwrap();
+    let db_path = create_test_sqlite_db(dir.path());
+    let conn = open_test_connection(&db_path);
+    add_unsequenced_session_message(&conn);
+    drop(conn);
+
+    // Even an empty 1.x store used to fail while preparing SELECT seq.
+    assert!(can_discover_database(&db_path));
+    assert!(
+        OpenCodeConnector::extract_from_sqlite(&db_path, None, None)
+            .unwrap()
+            .is_empty()
+    );
+
+    let conn = open_test_connection(&db_path);
+    conn.execute("INSERT INTO session (id) VALUES ('legacy')")
+        .unwrap();
+    insert_v1_text_message(&conn, "legacy", "msg-1", "user", "legacy question");
+    insert_v1_text_message(&conn, "legacy", "msg-2", "assistant", "legacy answer");
+    conn.execute(
+        "INSERT INTO session_message VALUES (
+            'early-message', 'legacy', 'user', 1700000000000, 1700000000000,
+            '{\"text\":\"must not replace the legacy transcript\"}'
+        )",
+    )
+    .unwrap();
+    drop(conn);
+    let before = fs::read(&db_path).unwrap();
+
+    let conversations = OpenCodeConnector::extract_from_sqlite(&db_path, None, None).unwrap();
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].metadata["opencode_schema"], "v1");
+    assert_eq!(conversations[0].messages.len(), 2);
+    assert_eq!(conversations[0].messages[0].content, "legacy question");
+    assert_eq!(conversations[0].messages[1].content, "legacy answer");
+    assert_eq!(fs::read(&db_path).unwrap(), before);
+}
+
+#[test]
+fn sqlite_unsupported_transcript_schema_is_not_discovered_or_queried() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("opencode.db");
+    let conn = open_test_connection(&db_path);
+    conn.execute_batch(
+        "CREATE TABLE session (
+            id TEXT PRIMARY KEY,
+            project_id TEXT,
+            title TEXT,
+            directory TEXT,
+            time_created INTEGER,
+            time_updated INTEGER
+        );",
+    )
+    .unwrap();
+    add_unsequenced_session_message(&conn);
+    drop(conn);
+
+    // With neither a sequenced transcript nor message/part, no supported
+    // layout is admitted. A matching filename must not cause a bad query.
+    let ctx = remote_scan_context(dir.path(), &db_path);
+    let connector = OpenCodeConnector::new();
+    assert!(connector.discover_source_files(&ctx).unwrap().is_empty());
+    assert!(connector.scan(&ctx).unwrap().is_empty());
 }

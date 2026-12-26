@@ -10,9 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
+use super::super::jsonl::recover_jsonl_suffix;
 use super::super::utils::MAX_SCAN_FILE_BYTES;
 
 const PROGRESS_LINE_STRIDE: usize = 1024;
+type IncompleteTailRecovery<'a> = (&'a Path, fn(&Path) -> bool);
 /// Maximum single JSONL line buffered by [`Records`] before draining to the
 /// next newline to bound memory on malformed or huge records.
 const MAX_RECORD_LINE_BYTES: usize = 64 * 1024 * 1024;
@@ -111,6 +113,16 @@ impl<'a> RolloutReader<'a> {
             records: Records::new(input, progress_tick),
             finished: false,
         })
+    }
+
+    pub(super) fn with_incomplete_tail_recovery(
+        mut self,
+        recovery: Option<fn(&Path) -> bool>,
+    ) -> Self {
+        if !self.compressed {
+            self.records.incomplete_tail_recovery = recovery.map(|policy| (self.path, policy));
+        }
+        self
     }
 
     pub(super) fn next_record(&mut self) -> Result<Option<(usize, Value)>> {
@@ -520,7 +532,9 @@ struct Records<'a, R> {
     line_buf: Vec<u8>,
     line_number: usize,
     bytes_read: u64,
+    recovered: Option<(usize, std::vec::IntoIter<Value>)>,
     progress_tick: Option<&'a (dyn Fn() + Send + Sync)>,
+    incomplete_tail_recovery: Option<IncompleteTailRecovery<'a>>,
 }
 
 impl<'a, R: BufRead> Records<'a, R> {
@@ -530,7 +544,9 @@ impl<'a, R: BufRead> Records<'a, R> {
             line_buf: Vec::new(),
             line_number: 0,
             bytes_read: 0,
+            recovered: None,
             progress_tick,
+            incomplete_tail_recovery: None,
         }
     }
 
@@ -578,6 +594,12 @@ impl<'a, R: BufRead> Records<'a, R> {
     }
 
     fn next_record(&mut self) -> Result<Option<(usize, Value)>> {
+        if let Some((index, records)) = &mut self.recovered {
+            if let Some(value) = records.next() {
+                return Ok(Some((*index, value)));
+            }
+            self.recovered = None;
+        }
         loop {
             if self.line_number % PROGRESS_LINE_STRIDE == 0 {
                 if let Some(tick) = self.progress_tick {
@@ -608,34 +630,74 @@ impl<'a, R: BufRead> Records<'a, R> {
                 continue;
             }
             let parsed = serde_json::from_str(text);
-            self.shrink_scratch_if_large();
             match parsed {
-                Ok(value) => return Ok(Some((index, value))),
-                Err(error) if !terminated && error.is_eof() => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!(
-                            "unfinished Codex JSONL record at line {}; retry this source",
-                            self.line_number
-                        ),
-                    )
-                    .into());
+                Ok(value) => {
+                    self.shrink_scratch_if_large();
+                    return Ok(Some((index, value)));
                 }
-                Err(_) if had_invalid_utf8 => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "invalid UTF-8 in Codex JSONL line {}; retry this source",
-                            self.line_number
-                        ),
-                    )
-                    .into());
+                Err(error) => {
+                    if !had_invalid_utf8 {
+                        let physical_line = decoded
+                            .strip_suffix('\n')
+                            .map_or(decoded.as_ref(), |line| {
+                                line.strip_suffix('\r').unwrap_or(line)
+                            });
+                        let mut recovered = recover_jsonl_suffix(physical_line).records.into_iter();
+                        if let Some(value) = recovered.next() {
+                            self.recovered = Some((index, recovered));
+                            self.shrink_scratch_if_large();
+                            return Ok(Some((index, value)));
+                        }
+                    }
+                    self.shrink_scratch_if_large();
+                    if !terminated && error.is_eof() {
+                        if had_invalid_utf8 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "invalid UTF-8 in Codex JSONL line {}; retry this source",
+                                    self.line_number
+                                ),
+                            )
+                            .into());
+                        }
+                        if let Some((path, policy)) = self.incomplete_tail_recovery
+                            && policy(path)
+                        {
+                            tracing::warn!(
+                                source_path = %path.display(),
+                                line_no = self.line_number,
+                                reason = "host_approved_incomplete_tail",
+                                "codex rollout has an incomplete final record; retaining complete records by host policy",
+                            );
+                            // Reach real EOF so a subsequent read failure
+                            // and the outer snapshot checks still apply.
+                            continue;
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "unfinished Codex JSONL record at line {}; retry this source",
+                                self.line_number
+                            ),
+                        )
+                        .into());
+                    }
+                    if had_invalid_utf8 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "invalid UTF-8 in Codex JSONL line {}; retry this source",
+                                self.line_number
+                            ),
+                        )
+                        .into());
+                    }
+                    // Keep the existing malformed-historical-record policy.
+                    // Only an unfinished final record, an unrecoverable
+                    // invalid-UTF-8 line, or an actual read failure aborts.
+                    // Never include potentially private record text in errors.
                 }
-                // Keep the existing malformed-historical-record policy. Only
-                // an unfinished final record, an unrecoverable invalid-UTF-8
-                // line, or an actual read failure aborts. Never include the
-                // record's potentially private text in errors.
-                Err(_) => {}
             }
         }
     }
@@ -829,6 +891,65 @@ mod tests {
             error.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::Other
         );
+    }
+
+    #[test]
+    fn recovered_records_keep_the_same_physical_index_and_complete_eof() {
+        let first = serde_json::json!({"type":"response_item", "timestamp":1,
+            "payload":{"type":"message", "role":"user", "content":"first recovered"}});
+        let second = serde_json::json!({"type":"response_item", "timestamp":2,
+            "payload":{"type":"function_call_output", "call_id":"call_1", "output":"second recovered"}});
+        for ending in ["", "\r\n"] {
+            let body = format!("{{\"before\":true}}\n{{\"content\":\"torn{first}{second}{ending}");
+            let ticks = AtomicUsize::new(0);
+            let tick = || {
+                ticks.fetch_add(1, Ordering::Relaxed);
+            };
+            let mut records = Records::new(Cursor::new(&body), Some(&tick));
+            assert_eq!(
+                records.next_record().unwrap(),
+                Some((0, serde_json::json!({"before":true})))
+            );
+            assert_eq!(records.next_record().unwrap(), Some((1, first.clone())));
+            assert_eq!(records.next_record().unwrap(), Some((1, second.clone())));
+            assert!(records.next_record().unwrap().is_none());
+            assert_eq!(records.bytes_read, body.len() as u64);
+            assert_eq!(ticks.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn approved_incomplete_record_still_propagates_a_later_read_error() {
+        struct FailsAfterEof {
+            input: Cursor<Vec<u8>>,
+            observed_eof: bool,
+        }
+        impl Read for FailsAfterEof {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if self.observed_eof {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "injected read failure after tail approval",
+                    ));
+                }
+                let count = self.input.read(buffer)?;
+                self.observed_eof = count == 0;
+                Ok(count)
+            }
+        }
+        let input = FailsAfterEof {
+            input: Cursor::new(b"{}\n{\"type\":".to_vec()),
+            observed_eof: false,
+        };
+        let mut records = Records::new(BufReader::new(input), None);
+        records.incomplete_tail_recovery = Some((Path::new("rollout-test.jsonl"), |_| true));
+        assert!(records.next_record().unwrap().is_some());
+        let error = records.next_record().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(format!("{error:#}").contains("injected read failure after tail approval"));
     }
 
     #[test]

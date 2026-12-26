@@ -39,6 +39,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod mirror_guard;
+
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

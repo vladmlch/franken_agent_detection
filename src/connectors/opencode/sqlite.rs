@@ -35,8 +35,8 @@ use super::parts::{
     sort_loaded_parts,
 };
 use crate::connectors::sqlite_sync::{
-    Connection, ConnectionExt, FrankenError, ParamValue, Row, RowExt,
-    open_read_only_with_snapshot_fallback, params,
+    Connection, ConnectionExt, FrankenError, OpenFlags, ParamValue, Row, RowExt,
+    open_read_only_with_snapshot_fallback, open_with_flags, params,
 };
 use crate::connectors::unwrap_skill_invocations;
 use crate::types::{NormalizedConversation, NormalizedInvocation, NormalizedMessage};
@@ -98,24 +98,22 @@ impl OpenCodeConnector {
         since_ts: Option<i64>,
         progress_tick: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Vec<NormalizedConversation>> {
+        let Some(schema) = OpenCodeSchema::inspect(conn, true)? else {
+            return Ok(Vec::new());
+        };
+
         // OpenCode 2.0.x keeps its sessions in `session_v2` and their transcripts in
         // `session_message`, next to the 1.x `session`/`message`/`part` tables; a
         // 1.x session migrated to 2.x keeps its id in both. Later 2.x builds keep
         // 2.x sessions in `session` itself, still with `session_message`
         // transcripts (cass GH #504). `session_v2` rows come first so a migrated
         // session keeps its 2.x metadata when `seen_ids` below drops the 1.x row.
-        let has_session_v2 = sqlite_table_exists(conn, "session_v2")?;
-        let has_session_message = sqlite_table_exists(conn, "session_message")?;
+        // Table names alone do not identify the transcript layout: OpenCode 1.x
+        // also creates `session_message`, without the 2.x `seq` column (#601).
         let mut sessions: Vec<SqliteSession> = Vec::new();
-        if has_session_v2 {
-            sessions.extend(Self::load_sqlite_sessions(conn, "session_v2")?);
+        for table in &schema.session_tables {
+            sessions.extend(Self::load_sqlite_sessions(conn, table)?);
         }
-        // Without 2.x tables the 1.x `session` table is required, as before.
-        if !has_session_v2 || sqlite_table_exists(conn, "session")? {
-            sessions.extend(Self::load_sqlite_sessions(conn, "session")?);
-        }
-        let has_v1_messages = !has_session_message
-            || (sqlite_table_exists(conn, "message")? && sqlite_table_exists(conn, "part")?);
         opencode_scan_tick(progress_tick, 0);
 
         // #372: on an incremental scan, restrict the (expensive) message/part
@@ -145,14 +143,15 @@ impl OpenCodeConnector {
                 .collect()
         });
 
-        let mut messages_by_session = if has_v1_messages {
+        let mut messages_by_session = if schema.v1_messages {
             Self::load_sqlite_messages_by_session(conn, keep_session_ids.as_ref(), progress_tick)?
         } else {
             HashMap::new()
         };
-        let mut v2_messages_by_session = if has_session_message {
+        let mut v2_messages_by_session = if schema.v2_messages {
             Self::load_sqlite_v2_messages_by_session(
                 conn,
+                schema.v2_parts,
                 keep_session_ids.as_ref(),
                 progress_tick,
             )?
@@ -298,8 +297,9 @@ impl OpenCodeConnector {
 
     /// OpenCode 2.x transcripts from `session_message`, grouped by session and
     /// ordered by the per-session `seq` OpenCode itself pages by (cass GH #504).
-    fn load_sqlite_v2_messages_by_session(
+    pub(super) fn load_sqlite_v2_messages_by_session(
         conn: &Connection,
+        has_session_parts: bool,
         keep_session_ids: Option<&HashSet<String>>,
         progress_tick: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<HashMap<String, Vec<NormalizedMessage>>> {
@@ -332,8 +332,12 @@ impl OpenCodeConnector {
             }
         };
 
-        let mut pending_by_session: HashMap<String, Vec<(Option<i64>, String, NormalizedMessage)>> =
-            HashMap::new();
+        // OpenCode 2.4 moved assistant items into session_part. A downgraded
+        // build can append inline items to an already split message. Match
+        // OpenCode's history reader: ordered parts, then any inline content.
+        // Only selected assistant rows contribute part queries.
+        let mut decoded_rows = Vec::with_capacity(rows.len());
+        let mut split_message_ids = HashSet::new();
         for (row_index, row) in rows.into_iter().enumerate() {
             opencode_scan_tick(progress_tick, row_index);
             let data: serde_json::Value = match serde_json::from_str(&row.data_json) {
@@ -346,6 +350,27 @@ impl OpenCodeConnector {
                     continue;
                 }
             };
+            if has_session_parts && row.message_type == "assistant" && data.is_object() {
+                split_message_ids.insert(row.id.clone());
+            }
+            decoded_rows.push((row, data));
+        }
+        let mut parts_by_message =
+            Self::load_sqlite_v2_parts_by_message(conn, &split_message_ids, progress_tick)?;
+
+        let mut pending_by_session: HashMap<String, Vec<(Option<i64>, String, NormalizedMessage)>> =
+            HashMap::new();
+        for (row_index, (row, mut data)) in decoded_rows.into_iter().enumerate() {
+            opencode_scan_tick(progress_tick, row_index);
+            if let Some(mut parts) = parts_by_message.remove(&row.id) {
+                if let Some(inline) = data
+                    .get_mut("content")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    parts.append(inline);
+                }
+                data["content"] = serde_json::Value::Array(parts);
+            }
             let Some((role, author, content)) = v2_message_content(&row.message_type, &data) else {
                 continue;
             };
@@ -412,6 +437,45 @@ impl OpenCodeConnector {
             messages_by_session.insert(session_id, messages);
         }
         Ok(messages_by_session)
+    }
+
+    /// Read only split parts needed by the selected assistant messages. Their
+    /// primary key begins with `message_id`, so these queries remain bounded to
+    /// the current conversation even when the database holds a large archive.
+    fn load_sqlite_v2_parts_by_message(
+        conn: &Connection,
+        message_ids: &HashSet<String>,
+        progress_tick: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<HashMap<String, Vec<serde_json::Value>>> {
+        let mut parts_by_message: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+        let id_list: Vec<&String> = message_ids.iter().collect();
+        let mut row_index = 0;
+        for chunk in id_list.chunks(OPENCODE_SQL_IN_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT message_id, data FROM session_part WHERE data IS NOT NULL AND message_id IN ({placeholders}) ORDER BY ordinal ASC"
+            );
+            let bind: Vec<ParamValue> = chunk
+                .iter()
+                .map(|id| ParamValue::from(id.as_str()))
+                .collect();
+            let rows: Vec<(String, String)> = conn
+                .query_map_collect(&sql, &bind, |row| {
+                    Ok((row.get_typed(0)?, row.get_typed(1)?))
+                })
+                .context("failed to query OpenCode session_part content")?;
+            for (message_id, data_json) in rows {
+                opencode_scan_tick(progress_tick, row_index);
+                row_index += 1;
+                match serde_json::from_str(&data_json) {
+                    Ok(part) => parts_by_message.entry(message_id).or_default().push(part),
+                    Err(error) => tracing::debug!(
+                        "opencode sqlite: failed to parse session_part data for {message_id}: {error}"
+                    ),
+                }
+            }
+        }
+        Ok(parts_by_message)
     }
 
     fn load_sqlite_messages_by_session(
@@ -652,16 +716,101 @@ impl OpenCodeConnector {
     }
 }
 
-/// Whether `table` exists: `PRAGMA table_info` returns no rows for a missing table.
-fn sqlite_table_exists(conn: &Connection, table: &str) -> Result<bool> {
-    let columns = conn
-        .query_map_collect(
-            &format!("PRAGMA table_info(\"{table}\")"),
-            params![],
-            |_row| Ok(()),
-        )
-        .with_context(|| format!("failed to check for OpenCode table {table}"))?;
-    Ok(!columns.is_empty())
+pub(super) struct OpenCodeSchema {
+    pub(super) session_tables: Vec<&'static str>,
+    pub(super) v1_messages: bool,
+    pub(super) v2_messages: bool,
+    pub(super) v2_parts: bool,
+}
+
+impl OpenCodeSchema {
+    /// Inspect SQLite table columns before selecting a transcript layout (#601).
+    ///
+    /// - ZCode containers are skipped (`Ok(None)`).
+    /// - When `fail_on_missing_session` is true and no OpenCode session table
+    ///   exists, returns `Err` to preserve F5 schema-drift reporting.
+    /// - When a session table exists without a supported transcript layout
+    ///   (e.g. unsequenced `session_message` with no `message`/`part`), returns
+    ///   `Ok(None)`.
+    pub(super) fn inspect(
+        conn: &Connection,
+        fail_on_missing_session: bool,
+    ) -> Result<Option<Self>> {
+        const SESSION: &[&str] = &[
+            "id",
+            "project_id",
+            "title",
+            "directory",
+            "time_created",
+            "time_updated",
+        ];
+
+        fn columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+            conn.query_map_collect(
+                &format!(r#"PRAGMA table_info("{table}")"#),
+                params![],
+                |row| row.get_typed(1),
+            )
+            .with_context(|| format!("failed to inspect OpenCode table {table}"))
+        }
+
+        fn contains(columns: &[String], required: &[&str]) -> bool {
+            required
+                .iter()
+                .all(|name| columns.iter().any(|col| col.eq_ignore_ascii_case(name)))
+        }
+
+        // ZCode shares 1.x table names but has a separate raw-mirroring policy.
+        if !columns(conn, "zcode_database_identity")?.is_empty() {
+            return Ok(None);
+        }
+        let mut session_tables = Vec::new();
+        for table in ["session_v2", "session"] {
+            if contains(&columns(conn, table)?, SESSION) {
+                session_tables.push(table);
+            }
+        }
+        if session_tables.is_empty() {
+            if fail_on_missing_session {
+                anyhow::bail!(
+                    "OpenCode schema drift: missing required session or session_v2 table"
+                );
+            }
+            return Ok(None);
+        }
+        let v1_messages = contains(
+            &columns(conn, "message")?,
+            &["id", "session_id", "data", "time_created"],
+        ) && contains(&columns(conn, "part")?, &["message_id", "data"]);
+        let v2_messages = contains(
+            &columns(conn, "session_message")?,
+            &["id", "session_id", "type", "seq", "data", "time_created"],
+        );
+        let v2_parts = v2_messages
+            && contains(
+                &columns(conn, "session_part")?,
+                &["message_id", "ordinal", "data"],
+            );
+        Ok((v1_messages || v2_messages).then_some(Self {
+            session_tables,
+            v1_messages,
+            v2_messages,
+            v2_parts,
+        }))
+    }
+}
+
+pub(super) fn can_discover_database(path: &Path) -> bool {
+    let Ok(conn) = open_with_flags(
+        path.to_string_lossy().as_ref(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return false;
+    };
+    matches!(
+        conn.read_transaction(|conn| OpenCodeSchema::inspect(conn, false)),
+        Ok(Some(_))
+    )
 }
 
 /// Role, author and indexable text of one OpenCode 2.x `session_message` row,

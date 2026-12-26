@@ -1,6 +1,8 @@
+mod completed_items;
 mod discovery;
 mod parse;
 mod reader;
+mod response_items;
 mod segments;
 mod subagent;
 #[cfg(test)]
@@ -17,6 +19,8 @@ pub use reader::{
 #[cfg(feature = "codex-zstd")]
 pub use reader::{compressed_rollout_declared_len, decompressed_rollout};
 
+use std::path::Path;
+
 use anyhow::Result;
 
 use discovery::{scan_codex_with_callback, scan_codex_with_hooks};
@@ -25,7 +29,9 @@ use super::scan::{DiscoveredSourceFile, ScanContext, SourceScanHooks};
 use super::{Connector, franken_detection_for_connector};
 use crate::types::{DetectionResult, NormalizedConversation};
 
-pub struct CodexConnector;
+pub struct CodexConnector {
+    incomplete_tail_recovery: Option<fn(&Path) -> bool>,
+}
 
 impl Default for CodexConnector {
     fn default() -> Self {
@@ -36,7 +42,17 @@ impl Default for CodexConnector {
 impl CodexConnector {
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self {
+            incomplete_tail_recovery: None,
+        }
+    }
+
+    /// Let the host decide whether an incomplete final JSONL record belongs to
+    /// an inactive source whose complete records may be retained.
+    #[must_use]
+    pub const fn with_incomplete_tail_recovery(mut self, recovery: fn(&Path) -> bool) -> Self {
+        self.incomplete_tail_recovery = Some(recovery);
+        self
     }
 }
 
@@ -47,7 +63,7 @@ impl Connector for CodexConnector {
 
     fn scan(&self, ctx: &ScanContext) -> Result<Vec<NormalizedConversation>> {
         let mut convs = Vec::new();
-        scan_codex_with_callback(ctx, &mut |conv| {
+        scan_codex_with_callback(ctx, self.incomplete_tail_recovery, &mut |conv| {
             convs.push(conv);
             Ok(())
         })?;
@@ -67,7 +83,7 @@ impl Connector for CodexConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        scan_codex_with_callback(ctx, on_conversation)
+        scan_codex_with_callback(ctx, self.incomplete_tail_recovery, on_conversation)
     }
 
     fn supports_source_boundaries(&self) -> bool {
@@ -80,6 +96,6 @@ impl Connector for CodexConnector {
         hooks: &mut SourceScanHooks<'_>,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        scan_codex_with_hooks(ctx, hooks, on_conversation)
+        scan_codex_with_hooks(ctx, hooks, self.incomplete_tail_recovery, on_conversation)
     }
 }

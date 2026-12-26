@@ -3,6 +3,8 @@
 //! **v1.2+ (SQLite):** Data is stored in `~/.local/share/opencode/opencode.db`
 //! with tables: session, message, part. The `message.data` and `part.data` columns
 //! contain JSON blobs.
+//! OpenCode 2.x uses `session_v2` / `session_message`; since 2.4, assistant
+//! content items are stored separately in `session_part`, ordered by ordinal.
 //!
 //! **Pre-v1.2 (JSON):** Data at `~/.local/share/opencode/storage/` using files:
 //!   - session/{projectID}/{sessionID}.json  - Session metadata

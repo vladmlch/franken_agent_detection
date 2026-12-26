@@ -9,6 +9,10 @@
         "content": "first question",
         "created_at": 1794519620000,
         "extra": {
+          "cass": {
+            "record_type": "response_item",
+            "thread_id": "01a1d1b4-5529-7cd3-97db-d52326514bc2"
+          },
           "payload": {
             "content": "first question",
             "role": "user",
@@ -26,6 +30,10 @@
         "content": "first answer",
         "created_at": 1794519660000,
         "extra": {
+          "cass": {
+            "record_type": "response_item",
+            "thread_id": "01a1d1b4-5529-7cd3-97db-d52326514bc2"
+          },
           "payload": {
             "content": "first answer",
             "role": "assistant",
@@ -43,6 +51,9 @@
         "content": "thinking about ls",
         "created_at": 1794519670000,
         "extra": {
+          "cass": {
+            "thread_id": "01a1d1b4-5529-7cd3-97db-d52326514bc2"
+          },
           "payload": {
             "text": "thinking about ls",
             "type": "agent_reasoning"
@@ -60,6 +71,9 @@
         "created_at": 1794519680000,
         "extra": {
           "cass": {
+            "call_id": "call-1",
+            "record_type": "response_item",
+            "thread_id": "01a1d1b4-5529-7cd3-97db-d52326514bc2",
             "token_usage": {
               "data_source": "api",
               "input_tokens": 120,
@@ -94,6 +108,11 @@
         "content": "file.txt",
         "created_at": 1794519690000,
         "extra": {
+          "cass": {
+            "call_id": "call-1",
+            "record_type": "response_item",
+            "thread_id": "01a1d1b4-5529-7cd3-97db-d52326514bc2"
+          },
           "payload": {
             "call_id": "call-1",
             "output": "file.txt",
@@ -126,6 +145,9 @@
         "content": "legacy name question",
         "created_at": 1794513600000,
         "extra": {
+          "cass": {
+            "record_type": "response_item"
+          },
           "payload": {
             "content": "legacy name question",
             "role": "user",

@@ -208,3 +208,59 @@ pub(super) fn remote_scan_context(
     let scan_root = crate::connectors::scan::ScanRoot::remote(root.to_path_buf(), origin, None);
     crate::connectors::scan::ScanContext::with_roots(data_dir.to_path_buf(), vec![scan_root], None)
 }
+
+pub(super) fn add_opencode_v2_parts(conn: &Connection) {
+    conn.execute_batch(
+        "CREATE TABLE session_part (
+            message_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            call_id TEXT,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL,
+            PRIMARY KEY (message_id, ordinal),
+            FOREIGN KEY (message_id) REFERENCES session_message(id) ON DELETE CASCADE,
+            FOREIGN KEY (session_id) REFERENCES session_v2(id) ON DELETE CASCADE
+        );",
+    )
+    .unwrap();
+}
+
+pub(super) fn insert_v2_part(
+    conn: &Connection,
+    session_id: &str,
+    seq: i64,
+    ordinal: i64,
+    data: serde_json::Value,
+) {
+    conn.execute_compat(
+        "INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, time_updated, data)
+         VALUES (?1, ?2, ?3, ?4, 1700000000000, 1700000000000, ?5)",
+        params![
+            format!("msg_{session_id}_{seq}"),
+            session_id,
+            ordinal,
+            data["type"].as_str().unwrap(),
+            data.to_string()
+        ],
+    )
+    .unwrap();
+}
+
+/// OpenCode 1.14.48 creates this table before the 2.x `seq` migration.
+pub(super) fn add_unsequenced_session_message(conn: &Connection) {
+    conn.execute_batch(
+        "CREATE TABLE session_message (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            type TEXT NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES session(id) ON DELETE CASCADE
+        );",
+    )
+    .unwrap();
+}

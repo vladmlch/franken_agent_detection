@@ -98,6 +98,9 @@ fn source_changed(before: &DiscoveredSourceFile, after: &DiscoveredSourceFile) -
             || after.modified_at_ms.is_some()
             || !is_absent(&before.source_path);
     }
+    if before.size_bytes != after.size_bytes || before.modified_at_ms != after.modified_at_ms {
+        return true;
+    }
     before.fs_metadata_changed()
 }
 

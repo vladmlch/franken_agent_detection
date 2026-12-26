@@ -116,7 +116,12 @@ fn home_join(parts: &[&str]) -> Option<PathBuf> {
 pub fn qwen_runtime_root_from_env() -> Option<PathBuf> {
     let raw = ["QWEN_RUNTIME_DIR", "QWEN_HOME"]
         .into_iter()
-        .find_map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()))?;
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        })?;
     let path = if raw == "~" {
         dirs::home_dir()?
     } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
@@ -254,6 +259,12 @@ fn env_override_roots(slug: &str) -> Option<Vec<PathBuf>> {
 /// Path admission shared by Gemini detection and session scanning.
 #[must_use]
 pub fn is_gemini_session_file(path: &Path) -> bool {
+    if path
+        .ancestors()
+        .any(|ancestor| ancestor.file_name().is_some_and(|n| n == ".qwen"))
+    {
+        return false;
+    }
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.starts_with("session-"))

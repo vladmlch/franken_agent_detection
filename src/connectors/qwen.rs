@@ -256,7 +256,14 @@ impl QwenConnector {
         }
 
         roots.sort_by(|a, b| a.root.path.cmp(&b.root.path));
-        roots.dedup_by(|a, b| a.root.path == b.root.path);
+        roots.dedup_by(|later, earlier| {
+            if later.root.path == earlier.root.path {
+                earlier.include_legacy |= later.include_legacy;
+                true
+            } else {
+                false
+            }
+        });
         roots
     }
 
@@ -442,12 +449,7 @@ fn qwen_source_modified_since(
 }
 
 fn qwen_source_key(path: &Path) -> PathBuf {
-    if QwenConnector::is_subagent_session_file(path) {
-        // Exact, parent and ancestor-symlink selections still name one agent log.
-        fs::canonicalize(path).unwrap_or_else(|_| dedupe_path_key(path))
-    } else {
-        dedupe_path_key(path)
-    }
+    fs::canonicalize(path).unwrap_or_else(|_| dedupe_path_key(path))
 }
 
 // Native JSONL semantics follow QwenLM/qwen-code at

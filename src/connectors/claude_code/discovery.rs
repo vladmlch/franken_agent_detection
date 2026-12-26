@@ -269,6 +269,7 @@ impl super::ClaudeCodeConnector {
         excluded_paths: &[PathBuf],
     ) -> Result<Vec<DiscoveredSourceFile>> {
         let mut out = Vec::new();
+        let mut seen_files = std::collections::HashSet::new();
         let mut failures =
             crate::connectors::checked_scan::ScanFailures::sources("Claude Code discovery");
         for root in Self::source_roots(ctx) {
@@ -282,6 +283,9 @@ impl super::ClaudeCodeConnector {
                 Self::session_files_checked(&scan_target, excluded_paths, &mut failures)
             };
             for path in session_paths {
+                if !seen_files.insert(crate::connectors::utils::dedupe_path_key(&path)) {
+                    continue;
+                }
                 if path_is_excluded(&path, excluded_paths) {
                     tracing::debug!(
                         path = %path.display(),

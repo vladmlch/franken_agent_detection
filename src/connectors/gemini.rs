@@ -412,7 +412,9 @@ impl GeminiConnector {
                     }
                 }
             }
-            if ctx.allow_local_default_stores {
+            if ctx.allow_local_default_stores
+                && ctx.scan_roots.iter().all(|root| root.origin.is_local())
+            {
                 if Self::looks_like_root(&ctx.data_dir) {
                     explicit.push(ScanRoot::local(ctx.data_dir.clone()));
                 }

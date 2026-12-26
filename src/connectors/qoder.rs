@@ -120,9 +120,6 @@ impl QoderConnector {
             push_unique(cfg.join("Qoder/SharedClientCache/cli/projects"));
         }
 
-        if roots.is_empty() {
-            roots.push(PathBuf::from(".qoder/projects"));
-        }
         roots
     }
 
@@ -292,6 +289,8 @@ impl QoderConnector {
                 let src = scan_root.mirrored_source_path.as_deref()?;
                 if src.contains(".qoder-cn") {
                     scan_root.mirrored_store(&[".qoder-cn", "projects"])
+                } else if src.contains(".qoder2") {
+                    scan_root.mirrored_store(&[".qoder2", "projects"])
                 } else if src.contains(".qoderwork") {
                     scan_root.mirrored_store(&[".qoderwork", "projects"])
                 } else {

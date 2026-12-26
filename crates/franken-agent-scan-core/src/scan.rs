@@ -381,6 +381,10 @@ pub struct DiscoveredSourceFile {
     pub required_for_reconstruction: bool,
     pub size_bytes: Option<u64>,
     pub modified_at_ms: Option<i64>,
+    #[cfg(unix)]
+    pub dev: Option<u64>,
+    #[cfg(unix)]
+    pub ino: Option<u64>,
 }
 
 impl DiscoveredSourceFile {
@@ -403,6 +407,10 @@ impl DiscoveredSourceFile {
             required_for_reconstruction,
             size_bytes: None,
             modified_at_ms: None,
+            #[cfg(unix)]
+            dev: None,
+            #[cfg(unix)]
+            ino: None,
         }
     }
 
@@ -417,6 +425,12 @@ impl DiscoveredSourceFile {
                     .ok()
                     .and_then(|duration| i64::try_from(duration.as_millis()).ok())
             });
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                self.dev = Some(metadata.dev());
+                self.ino = Some(metadata.ino());
+            }
         }
         self
     }
@@ -438,6 +452,16 @@ impl DiscoveredSourceFile {
                 .ok()
                 .and_then(|duration| i64::try_from(duration.as_millis()).ok())
         });
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if self.dev.is_some() && Some(metadata.dev()) != self.dev {
+                return true;
+            }
+            if self.ino.is_some() && Some(metadata.ino()) != self.ino {
+                return true;
+            }
+        }
         size_now != self.size_bytes || mtime_now != self.modified_at_ms
     }
 }

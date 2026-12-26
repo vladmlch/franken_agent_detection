@@ -99,6 +99,21 @@ fn absolute_path(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
 /// resolved (a symlink followed by `..` names the target's parent).
 fn resolve_existing_ancestor(path: &Path) -> std::io::Result<PathBuf> {
     use std::path::Component;
+    // Prevent Darwin/BSD realpath bypass on virtual file/.. paths (CAND-FAD-01 / a3e6ac0a60):
+    // if a proper ancestor is a regular file, resolve that backing file directly and
+    // preserve the opaque virtual suffix beneath it without letting `..` pop the file.
+    for ancestor in path.ancestors().skip(1) {
+        if std::fs::metadata(ancestor).is_ok_and(|meta| meta.is_file()) {
+            let resolved_ancestor = std::fs::canonicalize(ancestor)?;
+            let remainder = path.strip_prefix(ancestor).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "exclusion path is not under its own ancestor",
+                )
+            })?;
+            return Ok(resolved_ancestor.join(remainder));
+        }
+    }
     for ancestor in path.ancestors() {
         match std::fs::canonicalize(ancestor) {
             Ok(resolved_ancestor) => {

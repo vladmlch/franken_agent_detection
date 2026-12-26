@@ -35,8 +35,8 @@ use super::parts::{
     sort_loaded_parts,
 };
 use crate::connectors::sqlite_sync::{
-    Connection, ConnectionExt, FrankenError, OpenFlags, ParamValue, Row, RowExt,
-    open_read_only_with_snapshot_fallback, open_with_flags, params,
+    Connection, ConnectionExt, FrankenError, ParamValue, Row, RowExt,
+    open_read_only_with_snapshot_fallback, params,
 };
 use crate::connectors::unwrap_skill_invocations;
 use crate::types::{NormalizedConversation, NormalizedInvocation, NormalizedMessage};
@@ -801,10 +801,7 @@ impl OpenCodeSchema {
 }
 
 pub(super) fn can_discover_database(path: &Path) -> bool {
-    let Ok(conn) = open_with_flags(
-        path.to_string_lossy().as_ref(),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ) else {
+    let Ok(conn) = open_read_only_with_snapshot_fallback(path.to_string_lossy().as_ref()) else {
         return false;
     };
     matches!(

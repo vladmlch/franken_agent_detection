@@ -65,9 +65,9 @@ impl QwenConnector {
         Self
     }
 
-    fn default_root() -> PathBuf {
+    fn default_root() -> Option<PathBuf> {
         crate::qwen_runtime_root_from_env()
-            .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".qwen"))
+            .or_else(|| dirs::home_dir().map(|home| home.join(".qwen")))
     }
 
     fn looks_like_qwen_storage(path: &Path) -> bool {
@@ -240,8 +240,9 @@ impl QwenConnector {
             {
                 Self::append_qwen_roots(&mut roots, &ScanRoot::local(ctx.data_dir.clone()));
             } else if ctx.allow_local_default_stores {
-                let root = Self::default_root();
-                if super::checked_scan::present_or_io_error(&root) {
+                if let Some(root) = Self::default_root()
+                    && super::checked_scan::present_or_io_error(&root)
+                {
                     roots.push(QwenSourceRoot {
                         root: ScanRoot::local(root),
                         include_legacy: true,

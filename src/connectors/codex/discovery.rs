@@ -140,11 +140,15 @@ impl CodexConnector {
         }
     }
 
-    pub(super) fn home() -> PathBuf {
+    pub(super) fn default_home() -> Option<PathBuf> {
         if let Some(explicit) = env_path_nonempty("CODEX_HOME") {
-            return explicit;
+            return Some(explicit);
         }
-        dirs::home_dir().unwrap_or_default().join(".codex")
+        dirs::home_dir().map(|home| home.join(".codex"))
+    }
+
+    pub(super) fn home() -> PathBuf {
+        Self::default_home().unwrap_or_default()
     }
 
     pub(super) fn sessions_dir(home: &Path) -> PathBuf {
@@ -368,7 +372,10 @@ impl CodexConnector {
                 if is_codex_dir {
                     vec![ScanRoot::local(ctx.data_dir.clone())]
                 } else if ctx.allow_local_default_stores {
-                    vec![ScanRoot::local(Self::home())]
+                    Self::default_home()
+                        .into_iter()
+                        .map(ScanRoot::local)
+                        .collect()
                 } else {
                     Vec::new()
                 }

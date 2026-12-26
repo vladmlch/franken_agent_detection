@@ -99,7 +99,9 @@ impl AntigravityConnector {
         if let Some(explicit) = env_path_nonempty("CASS_ANTIGRAVITY_DATA_ROOT") {
             return vec![explicit];
         }
-        Self::default_base_roots(&dirs::home_dir().unwrap_or_default())
+        dirs::home_dir()
+            .map(|home| Self::default_base_roots(&home))
+            .unwrap_or_default()
     }
 
     /// The default IDE + CLI bases under a home directory, IDE first.

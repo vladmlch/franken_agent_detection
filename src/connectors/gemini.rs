@@ -313,11 +313,11 @@ impl GeminiConnector {
         Self
     }
 
-    fn root() -> PathBuf {
+    fn root() -> Option<PathBuf> {
         if let Some(explicit) = env_path_nonempty("GEMINI_HOME") {
-            return explicit;
+            return Some(explicit);
         }
-        dirs::home_dir().unwrap_or_default().join(".gemini/tmp")
+        dirs::home_dir().map(|home| home.join(".gemini/tmp"))
     }
 
     fn is_session_file(path: &Path) -> bool {
@@ -386,7 +386,7 @@ impl GeminiConnector {
             if Self::looks_like_root(&ctx.data_dir) {
                 vec![ScanRoot::local(ctx.data_dir.clone())]
             } else if ctx.allow_local_default_stores {
-                vec![ScanRoot::local(Self::root())]
+                Self::root().into_iter().map(ScanRoot::local).collect()
             } else {
                 Vec::new()
             }
@@ -412,13 +412,15 @@ impl GeminiConnector {
                     }
                 }
             }
-            if Self::looks_like_root(&ctx.data_dir) {
-                explicit.push(ScanRoot::local(ctx.data_dir.clone()));
-            }
-            if ctx.data_dir.file_name().is_some_and(|n| n == ".gemini") {
-                let candidate = ctx.data_dir.join("tmp");
-                if Self::looks_like_root(&candidate) {
-                    explicit.push(ScanRoot::local(candidate));
+            if ctx.allow_local_default_stores {
+                if Self::looks_like_root(&ctx.data_dir) {
+                    explicit.push(ScanRoot::local(ctx.data_dir.clone()));
+                }
+                if ctx.data_dir.file_name().is_some_and(|n| n == ".gemini") {
+                    let candidate = ctx.data_dir.join("tmp");
+                    if Self::looks_like_root(&candidate) {
+                        explicit.push(ScanRoot::local(candidate));
+                    }
                 }
             }
             explicit

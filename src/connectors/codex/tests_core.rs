@@ -1433,7 +1433,7 @@ fn wave_l_emits_reasoning_summary_and_skips_encrypted() {
     );
     std::fs::write(sessions.join("rollout-reasoning.jsonl"), body).unwrap();
     let connector = CodexConnector::new();
-    let ctx = ScanContext::local_default(dir.path().to_path_buf(), None);
+    let ctx = ScanContext::with_roots(dir.path().to_path_buf(), vec![ScanRoot::local(dir.path().to_path_buf())], None);
     let convs = connector.scan(&ctx).unwrap();
     assert_eq!(convs.len(), 1);
     assert_eq!(convs[0].messages.len(), 2);

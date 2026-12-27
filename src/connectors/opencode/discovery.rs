@@ -346,13 +346,16 @@ impl OpenCodeConnector {
             if path_is_excluded(&root.path, excluded_paths) {
                 continue;
             }
-            if !root.path.is_file() || !super::sqlite::can_discover_database(&root.path) {
+            if !root.path.is_file() {
                 continue;
             }
             let canonical = std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
             if path_is_excluded(&canonical, excluded_paths)
                 || sqlite_sidecars_excluded(&canonical, excluded_paths)
             {
+                continue;
+            }
+            if !super::sqlite::can_discover_database(&canonical) {
                 continue;
             }
             if !seen.insert(canonical) {

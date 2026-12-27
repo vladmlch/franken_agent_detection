@@ -822,12 +822,7 @@ impl ChatGptConnector {
                 // Get timestamp (ChatGPT uses float seconds)
                 let created_at = msg
                     .get("create_time")
-                    .and_then(|v| {
-                        v.as_f64()
-                            .filter(|ts| ts.is_finite() && (ts * 1000.0).abs() <= i64::MAX as f64)
-                            .map(|ts| (ts * 1000.0).round() as i64)
-                            .or_else(|| crate::connectors::utils::parse_timestamp(v))
-                    });
+                    .and_then(crate::connectors::utils::parse_timestamp);
 
                 // NOTE: Do NOT filter individual messages by timestamp here!
                 // The file-level check in file_modified_since() is sufficient.

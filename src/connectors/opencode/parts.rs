@@ -156,14 +156,12 @@ pub(super) fn normalize_sqlite_ts_value(val: &SqliteValue) -> Option<i64> {
     match val {
         SqliteValue::Integer(i) => normalize_opencode_timestamp(Some(*i)),
         SqliteValue::Real(f) => {
-            if !f.is_finite() || *f < 0.0 || *f > i64::MAX as f64 {
+            const I64_UPPER_EXCL: f64 = 9_223_372_036_854_775_808.0; // 2^63
+            if !f.is_finite() || *f < 0.0 || *f >= I64_UPPER_EXCL {
                 None
-            } else if *f < 100_000_000_000.0 {
-                #[allow(clippy::cast_possible_truncation)]
-                Some((*f * 1000.0).round() as i64)
             } else {
                 #[allow(clippy::cast_possible_truncation)]
-                normalize_opencode_timestamp(Some(f.round() as i64))
+                normalize_opencode_timestamp(Some(*f as i64))
             }
         }
         SqliteValue::Text(s) => {

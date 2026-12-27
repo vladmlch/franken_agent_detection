@@ -272,13 +272,14 @@ pub(super) fn parse_rollout_segment(
                 }
                 "session_meta" => {
                     if let Some(payload) = val.get("payload").filter(|v| v.is_object()) {
-                        if session_cwd.is_none() {
-                            session_cwd = payload
-                                .get("cwd")
-                                .and_then(|v| v.as_str())
-                                .map(str::trim)
-                                .filter(|cwd| !cwd.is_empty())
-                                .map(PathBuf::from);
+                        if let Some(cwd) = payload
+                            .get("cwd")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|cwd| !cwd.is_empty())
+                            .map(PathBuf::from)
+                        {
+                            session_cwd = Some(cwd);
                         }
                         // First header in the segment wins, mirroring the
                         // native read of the rollout's leading records.

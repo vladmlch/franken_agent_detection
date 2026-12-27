@@ -802,11 +802,11 @@ impl OpenCodeSchema {
 
 pub(super) fn can_discover_database(path: &Path) -> bool {
     let Ok(conn) = open_read_only_with_snapshot_fallback(path.to_string_lossy().as_ref()) else {
-        return false;
+        return true;
     };
-    matches!(
+    !matches!(
         conn.read_transaction(|conn| OpenCodeSchema::inspect(conn, false)),
-        Ok(Some(_))
+        Ok(None)
     )
 }
 

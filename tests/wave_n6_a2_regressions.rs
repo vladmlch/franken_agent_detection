@@ -278,3 +278,31 @@ fn def_n6_fad_a2_19_qoder_usage_summary_deduplicates_multi_block_reply() {
     assert_eq!(summary.api.input_tokens, Some(100));
     assert_eq!(summary.api.output_tokens, Some(50));
 }
+
+#[test]
+fn lane5_utils_parse_timestamp_negative_and_f64_consistency() {
+    use franken_agent_detection::connectors::utils::parse_timestamp;
+    use serde_json::json;
+
+    // Negative integer timestamps pass through unchanged per existing FAD contract
+    assert_eq!(parse_timestamp(&json!(-1)), Some(-1));
+    assert_eq!(parse_timestamp(&json!("-1")), Some(-1));
+    assert_eq!(parse_timestamp(&json!(1_700_000_000.5)), Some(1_700_000_000_500));
+    assert_eq!(parse_timestamp(&json!("1700000000.5")), Some(1_700_000_000_500));
+
+    // Zero epoch preserved
+    assert_eq!(parse_timestamp(&json!(0)), Some(0));
+    assert_eq!(parse_timestamp(&json!(0.0)), Some(0));
+
+    // Seconds / ms / us / ns consistency between integer and float
+    assert_eq!(parse_timestamp(&json!(1_700_000_000)), Some(1_700_000_000_000));
+    assert_eq!(parse_timestamp(&json!(1_700_000_000.5)), Some(1_700_000_000_500));
+    assert_eq!(parse_timestamp(&json!(1_700_000_000_000_i64)), Some(1_700_000_000_000));
+    assert_eq!(parse_timestamp(&json!(1_700_000_000_000_000_i64)), Some(1_700_000_000_000));
+    assert_eq!(parse_timestamp(&json!(1_700_000_000_000_000_000_i64)), Some(1_700_000_000_000));
+
+    // Overflow / non-finite rejected cleanly (2^63 must not saturate)
+    assert_eq!(parse_timestamp(&json!(1e30)), None);
+    assert_eq!(parse_timestamp(&json!("NaN")), None);
+    assert_eq!(parse_timestamp(&json!("inf")), None);
+}

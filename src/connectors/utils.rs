@@ -460,68 +460,65 @@ pub fn file_modified_since(path: &std::path::Path, since_ts: Option<i64>) -> boo
 /// Parse a timestamp from either i64 milliseconds or ISO-8601 string.
 /// Returns milliseconds since Unix epoch, or None if unparseable.
 #[must_use]
+/// Normalize an integer Unix timestamp (seconds, ms, µs, or ns) to milliseconds.
+/// Handles negative (pre-1970) timestamps symmetrically via `unsigned_abs()`.
+fn normalize_epoch_i64(ts: i64) -> i64 {
+    if ts < 0 {
+        ts
+    } else if ts < 100_000_000_000 {
+        ts.saturating_mul(1000)
+    } else if ts <= 100_000_000_000_000 {
+        ts
+    } else if ts <= 100_000_000_000_000_000 {
+        // Microsecond epoch: 1e14..=1e17 µs
+        ts / 1000
+    } else {
+        // Nanosecond epoch: >1e17 ns
+        ts / 1_000_000
+    }
+}
+
+/// Normalize a finite floating-point Unix timestamp (seconds, ms, µs, or ns) to milliseconds.
+/// Uses strict `< 2^63` post-scaling bounds to avoid `i64::MAX as f64` rounding up to `2^63`.
+fn normalize_epoch_f64(f: f64) -> Option<i64> {
+    const I64_UPPER_EXCL: f64 = 9_223_372_036_854_775_808.0; // 2^63
+    if !f.is_finite() {
+        return None;
+    }
+    let scaled = if f < 0.0 {
+        f
+    } else if f < 100_000_000_000.0 {
+        f * 1000.0
+    } else if f <= 100_000_000_000_000.0 {
+        f
+    } else if f <= 100_000_000_000_000_000.0 {
+        f / 1000.0
+    } else {
+        f / 1_000_000.0
+    };
+    let rounded = scaled.round();
+    if !rounded.is_finite() || rounded < -I64_UPPER_EXCL || rounded >= I64_UPPER_EXCL {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some(rounded as i64)
+}
+
 pub fn parse_timestamp(val: &serde_json::Value) -> Option<i64> {
     if let Some(ts) = val.as_i64() {
-        let ts = if (0..100_000_000_000).contains(&ts) {
-            ts.saturating_mul(1000)
-        } else if (100_000_000_000_000..=100_000_000_000_000_000).contains(&ts) {
-            // Microsecond epoch: 1e14–1e17 µs spans 1973–5138.
-            ts / 1000
-        } else if ts > 100_000_000_000_000_000 {
-            // Nanosecond epoch (>1e17 ns).
-            ts / 1_000_000
-        } else {
-            ts
-        };
-        return Some(ts);
+        return Some(normalize_epoch_i64(ts));
     }
-    // Handle JSON float numbers (e.g., 1700000000.5) — serde_json's as_i64()
-    // returns None for numbers with fractional parts, so check as_f64() too.
     if val.is_number() {
         if let Some(f) = val.as_f64() {
-            if f.is_finite() && f >= 0.0 && f <= i64::MAX as f64 {
-                #[allow(clippy::cast_possible_truncation)]
-                let ts = if f < 100_000_000_000.0 {
-                    (f * 1000.0).round() as i64
-                } else if (100_000_000_000_000.0..=100_000_000_000_000_000.0).contains(&f) {
-                    (f / 1000.0).round() as i64
-                } else if f > 100_000_000_000_000_000.0 {
-                    (f / 1_000_000.0).round() as i64
-                } else {
-                    f.round() as i64
-                };
-                return Some(ts);
-            }
+            return normalize_epoch_f64(f);
         }
     }
     if let Some(s) = val.as_str() {
         if let Ok(num) = s.parse::<i64>() {
-            let ts = if (0..100_000_000_000).contains(&num) {
-                num.saturating_mul(1000)
-            } else if (100_000_000_000_000..=100_000_000_000_000_000).contains(&num) {
-                num / 1000
-            } else if num > 100_000_000_000_000_000 {
-                num / 1_000_000
-            } else {
-                num
-            };
-            return Some(ts);
+            return Some(normalize_epoch_i64(num));
         }
         if let Ok(num) = s.parse::<f64>() {
-            if !num.is_finite() || num.abs() > i64::MAX as f64 {
-                return None;
-            }
-            #[allow(clippy::cast_possible_truncation)]
-            let ts = if (0.0..100_000_000_000.0).contains(&num) {
-                (num * 1000.0).round() as i64
-            } else if (100_000_000_000_000.0..=100_000_000_000_000_000.0).contains(&num) {
-                (num / 1000.0).round() as i64
-            } else if num > 100_000_000_000_000_000.0 {
-                (num / 1_000_000.0).round() as i64
-            } else {
-                num.round() as i64
-            };
-            return Some(ts);
+            return normalize_epoch_f64(num);
         }
         if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
             return Some(dt.timestamp_millis());

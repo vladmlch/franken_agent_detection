@@ -465,10 +465,11 @@ pub fn parse_timestamp(val: &serde_json::Value) -> Option<i64> {
         let ts = if (0..100_000_000_000).contains(&ts) {
             ts.saturating_mul(1000)
         } else if (100_000_000_000_000..=100_000_000_000_000_000).contains(&ts) {
-            // Microsecond epoch: 1e14–1e17 µs spans 1973–5138. No
-            // in-scope producer emits these today, but a µs value read as
-            // milliseconds lands ~55 millennia out, so band it explicitly.
+            // Microsecond epoch: 1e14–1e17 µs spans 1973–5138.
             ts / 1000
+        } else if ts > 100_000_000_000_000_000 {
+            // Nanosecond epoch (>1e17 ns).
+            ts / 1_000_000
         } else {
             ts
         };
@@ -476,17 +477,16 @@ pub fn parse_timestamp(val: &serde_json::Value) -> Option<i64> {
     }
     // Handle JSON float numbers (e.g., 1700000000.5) — serde_json's as_i64()
     // returns None for numbers with fractional parts, so check as_f64() too.
-    // Note: as_f64() also succeeds for integer Numbers, but those are already
-    // handled by as_i64() above.
     if val.is_number() {
         if let Some(f) = val.as_f64() {
-            if f.is_finite() && f > 0.0 {
+            if f.is_finite() && f >= 0.0 && f <= i64::MAX as f64 {
                 #[allow(clippy::cast_possible_truncation)]
                 let ts = if f < 100_000_000_000.0 {
                     (f * 1000.0).round() as i64
                 } else if (100_000_000_000_000.0..=100_000_000_000_000_000.0).contains(&f) {
-                    // Microsecond epoch (see the as_i64 branch above).
                     (f / 1000.0).round() as i64
+                } else if f > 100_000_000_000_000_000.0 {
+                    (f / 1_000_000.0).round() as i64
                 } else {
                     f.round() as i64
                 };
@@ -499,23 +499,25 @@ pub fn parse_timestamp(val: &serde_json::Value) -> Option<i64> {
             let ts = if (0..100_000_000_000).contains(&num) {
                 num.saturating_mul(1000)
             } else if (100_000_000_000_000..=100_000_000_000_000_000).contains(&num) {
-                // Microsecond epoch (see the as_i64 branch above).
                 num / 1000
+            } else if num > 100_000_000_000_000_000 {
+                num / 1_000_000
             } else {
                 num
             };
             return Some(ts);
         }
         if let Ok(num) = s.parse::<f64>() {
-            if !num.is_finite() {
+            if !num.is_finite() || num.abs() > i64::MAX as f64 {
                 return None;
             }
             #[allow(clippy::cast_possible_truncation)]
             let ts = if (0.0..100_000_000_000.0).contains(&num) {
                 (num * 1000.0).round() as i64
             } else if (100_000_000_000_000.0..=100_000_000_000_000_000.0).contains(&num) {
-                // Microsecond epoch (see the as_i64 branch above).
                 (num / 1000.0).round() as i64
+            } else if num > 100_000_000_000_000_000.0 {
+                (num / 1_000_000.0).round() as i64
             } else {
                 num.round() as i64
             };

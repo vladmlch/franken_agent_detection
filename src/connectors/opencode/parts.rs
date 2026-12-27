@@ -155,7 +155,17 @@ pub(super) fn optional_sqlite_value(row: &Row<'_>, index: usize) -> Option<Sqlit
 pub(super) fn normalize_sqlite_ts_value(val: &SqliteValue) -> Option<i64> {
     match val {
         SqliteValue::Integer(i) => normalize_opencode_timestamp(Some(*i)),
-        SqliteValue::Real(f) => normalize_opencode_timestamp(Some(*f as i64)),
+        SqliteValue::Real(f) => {
+            if !f.is_finite() || *f < 0.0 || *f > i64::MAX as f64 {
+                None
+            } else if *f < 100_000_000_000.0 {
+                #[allow(clippy::cast_possible_truncation)]
+                Some((*f * 1000.0).round() as i64)
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                normalize_opencode_timestamp(Some(f.round() as i64))
+            }
+        }
         SqliteValue::Text(s) => {
             // Try common SQLite/Drizzle datetime formats (space separator)
             if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {

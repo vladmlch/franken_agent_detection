@@ -757,24 +757,24 @@ pub(super) fn coalesce(messages: &mut Vec<NormalizedMessage>) {
         let mut partner = None;
         for key in &identities {
             if let Some(queue) = pending.get_mut(&(key.clone(), !completed)) {
-                while let Some(&index) = queue.front() {
+                while queue.front().is_some_and(|&index| paired[index]) {
+                    queue.pop_front();
+                }
+                let current = message
+                    .extra
+                    .pointer("/cass/usage_response_id")
+                    .and_then(Value::as_str);
+                if let Some(pos) = queue.iter().position(|&index| {
                     if paired[index] {
-                        queue.pop_front();
-                        continue;
+                        return false;
                     }
                     let previous = output[index]
                         .extra
                         .pointer("/cass/usage_response_id")
                         .and_then(Value::as_str);
-                    let current = message
-                        .extra
-                        .pointer("/cass/usage_response_id")
-                        .and_then(Value::as_str);
-                    if matches!((previous, current), (Some(a), Some(b)) if a != b) {
-                        break;
-                    }
-                    partner = queue.pop_front();
-                    break;
+                    !matches!((previous, current), (Some(a), Some(b)) if a != b)
+                }) {
+                    partner = queue.remove(pos);
                 }
             }
             if partner.is_some() {

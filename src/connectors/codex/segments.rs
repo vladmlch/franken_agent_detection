@@ -106,8 +106,12 @@ fn order(segments: &mut Vec<Candidate>) {
         return;
     }
     segments.sort_by(|a, b| {
-        rollout_session_path(&a.path)
-            .cmp(&rollout_session_path(&b.path))
+        let stem_a = rollout_session_path(&a.path);
+        let stem_b = rollout_session_path(&b.path);
+        stem_a
+            .file_name()
+            .cmp(&stem_b.file_name())
+            .then_with(|| stem_a.cmp(&stem_b))
             .then_with(|| a.path.cmp(&b.path))
     });
     let mut ordered: Vec<Candidate> = Vec::with_capacity(segments.len());

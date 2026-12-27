@@ -486,7 +486,16 @@ fn merge_qwen_fragments(base: &mut Value, mut fragment: Value) {
             }
         }
     }
-    if fragment["timestamp"].as_str() > base["timestamp"].as_str() {
+    let frag_newer = match (
+        parse_timestamp(&fragment["timestamp"]),
+        parse_timestamp(&base["timestamp"]),
+    ) {
+        (Some(ft), Some(bt)) => ft > bt,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => fragment["timestamp"].as_str() > base["timestamp"].as_str(),
+    };
+    if frag_newer {
         base["timestamp"] = fragment["timestamp"].take();
     }
 }

@@ -797,13 +797,12 @@ impl ChatGptConnector {
                 // Get content
                 let content_val = msg.get("content");
                 let raw_content_str = content_val.map_or_else(String::new, |content| {
-                    content
+                    let from_parts = content
                         .get("parts")
                         .filter(|parts| parts.is_array() || parts.is_object())
-                        .map_or_else(
-                            || Self::flatten_typed_content(content),
-                            Self::flatten_typed_content,
-                        )
+                        .map(Self::flatten_typed_content)
+                        .filter(|s| !s.trim().is_empty());
+                    from_parts.unwrap_or_else(|| Self::flatten_typed_content(content))
                 });
 
                 let invocations = Self::extract_message_invocations(msg, role, &raw_content_str);
@@ -823,8 +822,12 @@ impl ChatGptConnector {
                 // Get timestamp (ChatGPT uses float seconds)
                 let created_at = msg
                     .get("create_time")
-                    .and_then(|v| v.as_f64())
-                    .map(|ts| (ts * 1000.0).round() as i64);
+                    .and_then(|v| {
+                        v.as_f64()
+                            .filter(|ts| ts.is_finite() && (ts * 1000.0).abs() <= i64::MAX as f64)
+                            .map(|ts| (ts * 1000.0).round() as i64)
+                            .or_else(|| crate::connectors::utils::parse_timestamp(v))
+                    });
 
                 // NOTE: Do NOT filter individual messages by timestamp here!
                 // The file-level check in file_modified_since() is sufficient.

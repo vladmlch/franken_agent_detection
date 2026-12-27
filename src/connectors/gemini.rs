@@ -834,6 +834,8 @@ fn parsed_session_from_value(mut val: Value) -> Option<ParsedGeminiSession> {
     let session_id = val
         .get("sessionId")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(String::from);
     let project_hash = val
         .get("projectHash")
@@ -1014,7 +1016,11 @@ impl<'de> DeserializeSeed<'de> for GeminiObjectSeed<'_> {
                     match key.as_str() {
                         "sessionId" => {
                             let val = map.next_value::<Value>()?;
-                            self.state.session_id = val.as_str().map(str::to_owned);
+                            self.state.session_id = val
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
                         }
                         "projectHash" => {
                             let val = map.next_value::<Value>()?;

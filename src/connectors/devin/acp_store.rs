@@ -102,6 +102,9 @@ pub fn extract_acp_store(
             );
             if let Some(msg) = summary_msg {
                 update_ts_bounds(msg.created_at, &mut main_min_ts, &mut main_max_ts);
+                if let Some(ts) = msg.created_at {
+                    overall_max_ts = Some(overall_max_ts.map_or(ts, |prev| prev.max(ts)));
+                }
                 main_messages.push(msg);
             }
             if let Some(cand) = candidate {

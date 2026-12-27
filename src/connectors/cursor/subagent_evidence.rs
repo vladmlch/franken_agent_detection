@@ -403,9 +403,15 @@ impl CursorConnector {
         };
         match &parsed.subagent_composer_ids {
             Some(Value::Array(arr)) => {
-                for cid in arr.iter().filter_map(Value::as_str) {
-                    if !cid.is_empty() {
-                        ev.child_to_parent.insert(cid.to_string(), id.to_string());
+                for item in arr {
+                    match item.as_str() {
+                        Some(cid) if !cid.is_empty() => {
+                            ev.child_to_parent.insert(cid.to_string(), id.to_string());
+                        }
+                        Some(_) => {}
+                        None => {
+                            ev.uncertain_stores.insert(store.to_path_buf());
+                        }
                     }
                 }
             }
@@ -538,8 +544,11 @@ impl CursorConnector {
             // The composerData read failed, but header evidence is an
             // independent source: read it instead of discarding it (O1).
             let headers = Self::read_composer_headers(conn, tick);
+            let mut uncertain_stores = HashSet::new();
+            uncertain_stores.insert(store.to_path_buf());
             ComposerSubagentEvidence {
                 headers,
+                uncertain_stores,
                 ..ComposerSubagentEvidence::default()
             }
         }

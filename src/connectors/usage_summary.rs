@@ -180,7 +180,7 @@ pub fn summarize_conversation_usage(
 ) -> Result<ConversationTokenUsage, TokenUsageOverflow> {
     let is_claude = matches!(
         crate::canonical_connector_slug(&conversation.agent_slug),
-        Some("claude" | "claude_code")
+        Some("claude" | "claude_code" | "qoder")
     );
     let mut replies = HashMap::<(&str, &str), ReplyUsage>::new();
     if is_claude {

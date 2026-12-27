@@ -202,13 +202,19 @@ pub(super) fn extract_latest_custom_title(mut file: &fs::File) -> io::Result<Opt
         if val.get("type").and_then(serde_json::Value::as_str) != Some("custom-title") {
             continue;
         }
+        let has_title_field = ["customTitle", "title"]
+            .into_iter()
+            .any(|key| val.get(key).and_then(serde_json::Value::as_str).is_some());
         let candidate = ["customTitle", "title"].into_iter().find_map(|key| {
             val.get(key)
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
+                .filter(|s| !s.is_empty())
         });
         if let Some(title) = candidate {
-            latest = (!title.is_empty()).then(|| title.to_string());
+            latest = Some(title.to_string());
+        } else if has_title_field {
+            latest = None;
         }
     }
     Ok(latest)
@@ -228,14 +234,12 @@ pub(super) fn resolve_qoder_title(
             messages
                 .iter()
                 .find(|m| m.role == "user")
-                .map(|m| {
+                .and_then(|m| {
                     m.content
                         .lines()
-                        .next()
-                        .unwrap_or(&m.content)
-                        .chars()
-                        .take(100)
-                        .collect::<String>()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                        .map(|line| line.chars().take(100).collect::<String>())
                 })
                 .or_else(|| {
                     workspace

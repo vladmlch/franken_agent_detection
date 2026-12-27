@@ -430,14 +430,12 @@ pub fn parse_claude_records<R: BufRead>(
         messages
             .iter()
             .find(|m| m.role == "user")
-            .map(|m| {
+            .and_then(|m| {
                 m.content
                     .lines()
-                    .next()
-                    .unwrap_or(&m.content)
-                    .chars()
-                    .take(100)
-                    .collect::<String>()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(|line| line.chars().take(100).collect::<String>())
             })
             .or_else(|| {
                 workspace
@@ -480,7 +478,7 @@ pub fn parse_claude_records<R: BufRead>(
 pub(super) fn usage_only_extra(raw: &Value, role: &str, content: &mut String) -> Option<Value> {
     let has_counts = crate::connectors::token_extraction::extract_claude_code_tokens(raw)
         .has_token_data()
-        || raw.get("usage").is_some_and(|u| {
+        || raw.get("usage").or_else(|| raw.pointer("/message/usage")).is_some_and(|u| {
             [
                 "input_tokens",
                 "output_tokens",

@@ -92,7 +92,7 @@ pub fn load_qoder_title_map_from_db(db_path: &Path) -> anyhow::Result<HashMap<St
         ConnectionExt, RowExt, open_read_only_with_snapshot_fallback, store_is_provably_empty,
     };
 
-    if !fs::symlink_metadata(db_path).is_ok_and(|meta| meta.file_type().is_file())
+    if !fs::metadata(db_path).is_ok_and(|meta| meta.is_file())
         || store_is_provably_empty(db_path)
     {
         return Ok(HashMap::new());

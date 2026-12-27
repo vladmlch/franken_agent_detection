@@ -618,6 +618,27 @@ impl<'a, R: BufRead> Records<'a, R> {
             self.line_number += 1;
             if exceeded {
                 self.shrink_scratch_if_large();
+                if !terminated {
+                    if let Some((path, policy)) = self.incomplete_tail_recovery
+                        && policy(path)
+                    {
+                        tracing::warn!(
+                            source_path = %path.display(),
+                            line_no = self.line_number,
+                            reason = "host_approved_incomplete_tail",
+                            "codex rollout has an oversized incomplete final record; retaining complete records by host policy",
+                        );
+                        continue;
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "unfinished Codex JSONL record at line {}; retry this source",
+                            self.line_number
+                        ),
+                    )
+                    .into());
+                }
                 continue;
             }
             let (decoded, had_invalid_utf8) = match std::str::from_utf8(&self.line_buf) {

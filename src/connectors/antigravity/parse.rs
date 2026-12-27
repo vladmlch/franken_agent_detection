@@ -365,7 +365,9 @@ pub(super) fn record_to_message(rec: &Value) -> Option<NormalizedMessage> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let tool_calls = rec.get("tool_calls").filter(|v| v.is_array());
+    let tool_calls = rec
+        .get("tool_calls")
+        .filter(|v| v.as_array().is_some_and(|arr| !arr.is_empty()));
 
     match step_type {
         "USER_INPUT" => {

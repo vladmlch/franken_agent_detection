@@ -23,13 +23,17 @@ use franken_agent_detection::connectors::{
 use franken_agent_detection::{Connector, Origin, ScanContext, ScanRoot};
 use std::fs;
 use std::path::Path;
+#[cfg(feature = "devin")]
+#[path = "fixtures/devin_acp/mod.rs"]
+mod devin_acp;
 
 fn scan_with(conn: &dyn Connector, root: &Path) -> Vec<franken_agent_detection::NormalizedConversation> {
     let ctx = ScanContext::with_roots(
         root.to_path_buf(),
         vec![ScanRoot::local(root.to_path_buf())],
         None,
-    );
+    )
+    .without_local_default_stores();
     conn.scan(&ctx).expect("connector scan must succeed on valid/malformed fixtures")
 }
 
@@ -300,4 +304,175 @@ fn wave_n7_a25_all_10_connectors_200_scenarios_matrix() {
     }
     assert_eq!(total_scenarios, 200);
     eprintln!("WAVE_N7_A25_ALL10_MATRIX_PASS connectors=10 scenarios={total_scenarios}");
+}
+
+
+#[test]
+fn wave_n7_a25_remaining_6_connectors_positive_semantic_ledgers() {
+    let mut scenarios = 0usize;
+
+    // 1) Antigravity: 10 positive-parse scenarios (turns, Unicode, malformed line resilience, idempotency)
+    for i in 0..10usize {
+        let tmp = tempfile::tempdir().unwrap();
+        let brain = tmp.path().join(format!(".gemini/antigravity/brain/sess-{i}/.system_generated/logs"));
+        fs::create_dir_all(&brain).unwrap();
+        let unicode = if i % 2 == 0 { " 日本語 αβγ" } else { "" };
+        let mut lines = vec![
+            format!(r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-06-11T20:14:42Z","content":"<USER_REQUEST>\nag_prompt_{i}{unicode}\n</USER_REQUEST>"}}"#),
+            format!(r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-06-11T20:14:43Z","content":"ag_reply_{i}{unicode}"}}"#),
+        ];
+        if i % 3 == 0 {
+            lines.push("{malformed_antigravity_line".to_string());
+        }
+        fs::write(brain.join("transcript_full.jsonl"), lines.join("\n") + "\n").unwrap();
+        let convs = scan_with(&AntigravityConnector, tmp.path());
+        assert_eq!(convs.len(), 1, "antigravity scenario {i}: expected 1 conversation");
+        assert_eq!(convs[0].agent_slug, "antigravity");
+        assert!(convs[0].messages.len() >= 2, "antigravity scenario {i}: expected >=2 messages");
+        assert!(convs[0].messages.iter().any(|m| m.content.contains(&format!("ag_prompt_{i}"))));
+        assert!(convs[0].messages.iter().any(|m| m.content.contains(&format!("ag_reply_{i}"))));
+        let rescan = scan_with(&AntigravityConnector, tmp.path());
+        assert_eq!(rescan.len(), convs.len(), "antigravity scenario {i}: idempotency");
+        assert_eq!(rescan[0].messages.len(), convs[0].messages.len());
+        scenarios += 1;
+    }
+
+    // 2) Qoder: 10 positive-parse scenarios
+    for i in 0..10usize {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".qoder/projects/proj");
+        fs::create_dir_all(&dir).unwrap();
+        let sid = format!("11111111-1111-4111-8111-1111111111{:02}", i);
+        let unicode = if i % 2 == 0 { " ΩΣ" } else { "" };
+        let mut lines = vec![
+            format!(r#"{{"uuid":"u-{i}","parentUuid":null,"sessionId":"{sid}","timestamp":"2026-01-05T10:00:01Z","type":"user","message":{{"role":"user","content":"qoder_user_{i}{unicode}"}}}}"#),
+            format!(r#"{{"uuid":"a-{i}","parentUuid":"u-{i}","sessionId":"{sid}","timestamp":"2026-01-05T10:00:02Z","type":"assistant","message":{{"role":"assistant","content":"qoder_asst_{i}{unicode}"}}}}"#),
+        ];
+        if i % 3 == 0 {
+            lines.push("{corrupt_qoder_tail".to_string());
+        }
+        fs::write(dir.join(format!("{sid}.jsonl")), lines.join("\n") + "\n").unwrap();
+        let convs = scan_with(&QoderConnector, &tmp.path().join(".qoder"));
+        assert_eq!(convs.len(), 1, "qoder scenario {i}: expected 1 conversation");
+        assert_eq!(convs[0].agent_slug, "qoder");
+        assert_eq!(convs[0].messages.len(), 2, "qoder scenario {i}: exact multiplicity");
+        assert_eq!(convs[0].messages[0].role, "user");
+        assert_eq!(convs[0].messages[1].role, "assistant");
+        assert!(convs[0].messages[0].content.contains(&format!("qoder_user_{i}")));
+        assert!(convs[0].messages[1].content.contains(&format!("qoder_asst_{i}")));
+        let rescan = scan_with(&QoderConnector, &tmp.path().join(".qoder"));
+        assert_eq!(rescan[0].messages.len(), 2);
+        scenarios += 1;
+    }
+
+    // 3) Cursor: 10 positive-parse scenarios (agent-transcripts JSONL)
+    for i in 0..10usize {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(format!(".cursor/projects/p{i}/agent-transcripts/sess-{i}"));
+        fs::create_dir_all(&dir).unwrap();
+        let unicode = if i % 2 == 0 { " 🚀" } else { "" };
+        let mut lines = vec![
+            format!(r#"{{"role":"user","message":{{"content":"cursor_user_{i}{unicode}"}}}}"#),
+            format!(r#"{{"role":"assistant","message":{{"content":"cursor_asst_{i}{unicode}"}}}}"#),
+        ];
+        if i % 3 == 0 {
+            lines.push("not valid json".to_string());
+        }
+        fs::write(dir.join(format!("sess-{i}.jsonl")), lines.join("\n") + "\n").unwrap();
+        let convs = scan_with(&CursorConnector, tmp.path());
+        assert_eq!(convs.len(), 1, "cursor scenario {i}: expected 1 conversation");
+        assert_eq!(convs[0].agent_slug, "cursor");
+        assert_eq!(convs[0].messages.len(), 2, "cursor scenario {i}: exact multiplicity");
+        assert!(convs[0].messages[0].content.contains(&format!("cursor_user_{i}")));
+        assert!(convs[0].messages[1].content.contains(&format!("cursor_asst_{i}")));
+        let rescan = scan_with(&CursorConnector, tmp.path());
+        assert_eq!(rescan[0].messages.len(), 2);
+        scenarios += 1;
+    }
+
+    // 4) OpenCode: 10 positive-parse scenarios (storage session/message/part JSON)
+    for i in 0..10usize {
+        let tmp = tempfile::tempdir().unwrap();
+        let stor = tmp.path().join(".local/share/opencode/storage");
+        fs::create_dir_all(stor.join("session/proj")).unwrap();
+        fs::create_dir_all(stor.join(format!("message/oc-{i}"))).unwrap();
+        fs::create_dir_all(stor.join(format!("part/m1-{i}"))).unwrap();
+        fs::create_dir_all(stor.join(format!("part/m2-{i}"))).unwrap();
+        let unicode = if i % 2 == 0 { " 日本語" } else { "" };
+        fs::write(
+            stor.join(format!("session/proj/oc-{i}.json")),
+            format!(r#"{{"id":"oc-{i}","title":"OC Title {i}"}}"#),
+        ).unwrap();
+        fs::write(
+            stor.join(format!("message/oc-{i}/m1-{i}.json")),
+            format!(r#"{{"id":"m1-{i}","role":"user","time":{{"created":1700000001000}}}}"#),
+        ).unwrap();
+        fs::write(
+            stor.join(format!("message/oc-{i}/m2-{i}.json")),
+            format!(r#"{{"id":"m2-{i}","role":"assistant","time":{{"created":1700000002000}}}}"#),
+        ).unwrap();
+        fs::write(
+            stor.join(format!("part/m1-{i}/p1.json")),
+            format!(r#"{{"id":"p1","type":"text","text":"oc_user_{i}{unicode}"}}"#),
+        ).unwrap();
+        fs::write(
+            stor.join(format!("part/m2-{i}/p2.json")),
+            format!(r#"{{"id":"p2","type":"text","text":"oc_asst_{i}{unicode}"}}"#),
+        ).unwrap();
+        let convs = scan_with(&OpenCodeConnector, &stor);
+        assert_eq!(convs.len(), 1, "opencode scenario {i}: expected 1 conversation");
+        assert_eq!(convs[0].agent_slug, "opencode");
+        assert_eq!(convs[0].messages.len(), 2, "opencode scenario {i}: exact multiplicity");
+        assert!(convs[0].messages.iter().any(|m| m.content.contains(&format!("oc_user_{i}"))));
+        assert!(convs[0].messages.iter().any(|m| m.content.contains(&format!("oc_asst_{i}"))));
+        let rescan = scan_with(&OpenCodeConnector, &stor);
+        assert_eq!(rescan[0].messages.len(), 2);
+        scenarios += 1;
+    }
+
+    // 5) ChatGPT: 10 positive-parse scenarios (v1 unencrypted conversations-uuid dir)
+    for i in 0..10usize {
+        let tmp = tempfile::tempdir().unwrap();
+        let conv_dir = tmp.path().join(format!("conversations-uuid{i}"));
+        fs::create_dir_all(&conv_dir).unwrap();
+        let unicode = if i % 2 == 0 { " αβγ" } else { "" };
+        let conv_json = format!(
+            r#"{{"id":"cgpt-{i}","title":"ChatGPT {i}","mapping":{{"n1":{{"message":{{"author":{{"role":"user"}},"content":{{"parts":["cgpt_user_{i}{unicode}"]}},"create_time":1700000001.0}}}},"n2":{{"message":{{"author":{{"role":"assistant"}},"content":{{"parts":["cgpt_asst_{i}{unicode}"]}},"create_time":1700000002.0}}}}}}}}"#
+        );
+        fs::write(conv_dir.join(format!("c{i}.json")), conv_json).unwrap();
+        let conn = ChatGptConnector::default();
+        let convs = scan_with(&conn, tmp.path());
+        assert_eq!(convs.len(), 1, "chatgpt scenario {i}: expected 1 conversation");
+        assert_eq!(convs[0].agent_slug, "chatgpt");
+        assert_eq!(convs[0].messages.len(), 2, "chatgpt scenario {i}: exact multiplicity");
+        assert!(convs[0].messages.iter().any(|m| m.content.contains(&format!("cgpt_user_{i}"))));
+        assert!(convs[0].messages.iter().any(|m| m.content.contains(&format!("cgpt_asst_{i}"))));
+        let rescan = scan_with(&conn, tmp.path());
+        assert_eq!(rescan[0].messages.len(), 2);
+        scenarios += 1;
+    }
+
+    // 6) Devin: 10 positive-parse scenarios (ACP SQLite main & subagent fixtures)
+    #[cfg(feature = "devin")]
+    for i in 0..10usize {
+        let tmp = tempfile::tempdir().unwrap();
+        let acp_dir = tmp.path().join("acp-messages");
+        let stem = format!("22222222-2222-4222-8222-2222222222{:02}", i);
+        let db_path = acp_dir.join(format!("{stem}.db"));
+        if i % 2 == 0 {
+            devin_acp::build_main_session_db(&db_path);
+        } else {
+            devin_acp::build_subagent_session_db(&db_path);
+        }
+        let convs = scan_with(&DevinConnector::new(), &acp_dir);
+        let exp = if i % 2 == 0 { 1 } else { 2 }; assert_eq!(convs.len(), exp, "devin scenario {i}: expected {exp} conversations");
+        assert_eq!(convs[0].agent_slug, "devin");
+        assert!(!convs[0].messages.is_empty(), "devin scenario {i}: expected messages");
+        let rescan = scan_with(&DevinConnector::new(), &acp_dir);
+        assert_eq!(rescan[0].messages.len(), convs[0].messages.len());
+        scenarios += 1;
+    }
+
+    assert_eq!(scenarios, 60);
+    eprintln!("WAVE_N7_A25_REMAINING6_POSITIVE_SEMANTIC_PASS connectors=6 scenarios={scenarios}");
 }

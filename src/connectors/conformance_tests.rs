@@ -652,19 +652,27 @@ mod conformance {
             };
 
             // Should serialize to valid JSON
-            let json_str = serde_json::to_string(&conv);
-            assert!(
-                json_str.is_ok(),
-                "NormalizedConversation should serialize to JSON"
-            );
+            let json_str = serde_json::to_string(&conv)
+                .expect("NormalizedConversation should serialize to JSON");
+            assert!(json_str.contains("test-123"));
+            assert!(json_str.contains("Hi there!"));
 
-            // Should deserialize back
-            let parsed: Result<NormalizedConversation, _> =
-                serde_json::from_str(&json_str.unwrap());
-            assert!(
-                parsed.is_ok(),
-                "NormalizedConversation should deserialize from JSON"
-            );
+            // Should deserialize back with full field fidelity
+            let parsed: NormalizedConversation = serde_json::from_str(&json_str)
+                .expect("NormalizedConversation should deserialize from JSON");
+            assert_eq!(parsed.agent_slug, conv.agent_slug);
+            assert_eq!(parsed.external_id, conv.external_id);
+            assert_eq!(parsed.title, conv.title);
+            assert_eq!(parsed.workspace, conv.workspace);
+            assert_eq!(parsed.source_path, conv.source_path);
+            assert_eq!(parsed.started_at, conv.started_at);
+            assert_eq!(parsed.ended_at, conv.ended_at);
+            assert_eq!(parsed.metadata, conv.metadata);
+            assert_eq!(parsed.messages.len(), 2);
+            assert_eq!(parsed.messages[0].role, "user");
+            assert_eq!(parsed.messages[0].content, "Hello");
+            assert_eq!(parsed.messages[1].role, "assistant");
+            assert_eq!(parsed.messages[1].content, "Hi there!");
         }
 
         #[test]

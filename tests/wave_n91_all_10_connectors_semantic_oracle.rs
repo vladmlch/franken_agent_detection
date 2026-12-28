@@ -61,6 +61,11 @@ fn wave_n91_g10_all_10_connectors_positive_malformed_duplicate_tool_and_incremen
         let future_ts = 4_102_444_800_000i64; // year 2100
         let c_inc = scan_iso(&CodexConnector::new(), &root, Some(future_ts));
         assert!(c_inc.is_empty(), "codex incremental future since_ts must skip old files");
+        let past_ts = 1_000_000_000_000i64; // year 2001
+        let c_past = scan_iso(&CodexConnector::new(), &root, Some(past_ts));
+        assert_eq!(c_past.len(), 1, "codex incremental past since_ts must include newer files");
+        assert_eq!(c_past[0].agent_slug, "codex");
+        assert!(c_past[0].messages.iter().any(|m| m.content.contains("Inspect storage bug")));
     }
 
     // 2. Claude Code: positive + tool_use block + malformed tail + idempotent rescan

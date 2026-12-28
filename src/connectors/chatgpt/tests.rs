@@ -1151,7 +1151,17 @@ fn parse_null_bytes_in_content_handled() {
         encryption_key: None,
     };
     let result = connector.parse_conversation_file(&conv_file, None, false);
-    assert!(result.is_ok(), "null bytes should not cause errors");
+    let conv = result
+        .expect("null bytes should not cause errors")
+        .expect("conversation with null bytes should yield a NormalizedConversation");
+    assert_eq!(conv.agent_slug, "chatgpt");
+    assert_eq!(conv.messages.len(), 1);
+    assert_eq!(conv.messages[0].role, "user");
+    assert!(
+        conv.messages[0].content.contains("before") && conv.messages[0].content.contains("after"),
+        "parsed content should preserve text around null byte, got: {:?}",
+        conv.messages[0].content
+    );
 }
 
 #[test]

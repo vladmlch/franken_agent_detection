@@ -1820,3 +1820,52 @@ fn snapshot_copy_and_fallback_fail_closed_on_dangling_wal_or_journal_symlink() {
         );
     }
 }
+
+
+#[test]
+fn n8_open_snapshot_copy_enforces_exact_budget_and_free_space_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("budget_bounds.db");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)", [])
+            .unwrap();
+        conn.execute("INSERT INTO items (id, val) VALUES (1, 'ok')", [])
+            .unwrap();
+    }
+    let wal = sidecar_path(&db, "-wal");
+    let db_len = std::fs::metadata(&db).unwrap().len();
+    let wal_len = std::fs::metadata(&wal).map_or(0, |m| m.len());
+    let total = db_len + wal_len;
+    assert!(total > 0);
+
+    // Exact cap + exact 2*total free space succeeds.
+    let exact_ok = SnapshotBudget {
+        max_bytes: total,
+        free_bytes: total * 2,
+    };
+    assert!(
+        open_snapshot_copy(&db, &exact_ok).is_ok(),
+        "total == max_bytes and free_bytes == 2 * total must succeed"
+    );
+
+    // One byte under max_bytes fails.
+    let over_cap = SnapshotBudget {
+        max_bytes: total - 1,
+        free_bytes: u64::MAX,
+    };
+    let Err(err) = open_snapshot_copy(&db, &over_cap) else { panic!("total > max_bytes must fail"); };
+    assert!(err.to_string().contains("too large"), "unexpected err: {err}");
+
+    // One byte under 2*total free space fails.
+    let low_free = SnapshotBudget {
+        max_bytes: total,
+        free_bytes: total * 2 - 1,
+    };
+    let Err(err) = open_snapshot_copy(&db, &low_free) else { panic!("free_bytes < 2*total must fail"); };
+    assert!(
+        err.to_string().contains("too little free space"),
+        "unexpected err: {err}"
+    );
+}

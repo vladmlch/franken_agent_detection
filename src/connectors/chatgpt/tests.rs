@@ -1712,3 +1712,40 @@ fn fallback_messages_keep_real_text_alongside_tool_call_nodes() {
     assert_eq!(parsed.messages[0].invocations.len(), 1);
     assert_eq!(parsed.messages[0].invocations[0].name, "Read");
 }
+
+
+#[test]
+fn wave_n8_chatgpt_mutation_killers() {
+    // flatten_typed_content: multi-segment joining with newline, skipping empty segments & opaque media
+    let val = serde_json::json!([
+        {"type": "text", "text": "first_line"},
+        {"type": "text", "text": ""},
+        {"type": "image", "url": "https://example.invalid/img.png"},
+        {"type": "text", "text": "second_line"}
+    ]);
+    let flat = ChatGptConnector::flatten_typed_content(&val);
+    assert_eq!(flat, "first_line\nsecond_line");
+
+    // Deeply nested arrays up to MAX_DEPTH must still flatten without panic
+    let mut nested = serde_json::json!("deep_leaf");
+    for _ in 0..8 {
+        nested = serde_json::json!([nested]);
+    }
+    assert_eq!(ChatGptConnector::flatten_typed_content(&nested), "deep_leaf");
+
+    // chatgpt_key_file_mode_is_safe on unix: 0o600 is safe, 0o644 is unsafe
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let safe_p = dir.path().join("safe.key");
+        fs::write(&safe_p, b"secret").unwrap();
+        fs::set_permissions(&safe_p, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(ChatGptConnector::chatgpt_key_file_mode_is_safe(&safe_p));
+
+        let unsafe_p = dir.path().join("unsafe.key");
+        fs::write(&unsafe_p, b"secret").unwrap();
+        fs::set_permissions(&unsafe_p, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!ChatGptConnector::chatgpt_key_file_mode_is_safe(&unsafe_p));
+    }
+}

@@ -512,7 +512,13 @@ fn open_snapshot_copy(db_path: &Path, budget: &SnapshotBudget) -> Result<Connect
         // WAL-index — the same scan-error path every other unreadable
         // store takes, so the scan reports it and keeps indexing the rest.
         let wal_bytes = before_wal.map_or(0, |wal| wal.len);
-        let total_bytes = before_db.len + wal_bytes;
+        let total_bytes = before_db.len.checked_add(wal_bytes).ok_or_else(|| {
+            SqliteError::Internal(format!(
+                "the SQLite store {} has an overflowing total size ({} bytes db + {wal_bytes}                  bytes write-ahead log) for a private snapshot copy",
+                db_path.display(),
+                before_db.len
+            ))
+        })?;
         if total_bytes > budget.max_bytes {
             let db_bytes = before_db.len;
             let max_bytes = budget.max_bytes;
@@ -531,7 +537,7 @@ fn open_snapshot_copy(db_path: &Path, budget: &SnapshotBudget) -> Result<Connect
         // equal to twice the copy leaves exactly the copy's own size, which
         // is not less, so it still copies.
         let free_bytes = budget.free_bytes;
-        if free_bytes < total_bytes.saturating_mul(2) {
+        if total_bytes.checked_mul(2).is_none_or(|needed| free_bytes < needed) {
             return Err(SqliteError::Internal(format!(
                 "too little free space in the temp dir to copy the SQLite store {} for a \
                  read-only snapshot ({total_bytes} bytes to copy, {free_bytes} bytes \

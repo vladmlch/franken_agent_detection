@@ -2008,4 +2008,61 @@ mod tests {
 
         assert_eq!(convs.len(), 1);
     }
+
+    #[test]
+    fn wave_n8_qwen_mutation_killers() {
+        // sanitize_subagent_component: preserve ASCII alnum, '_', '-' and replace others
+        assert_eq!(sanitize_subagent_component("abc_123-XYZ"), "abc_123-XYZ");
+        assert_eq!(sanitize_subagent_component("a b/c:d"), "a_b_c_d");
+
+        // subagent_metadata_text: non-empty <= 4096 passes; whitespace or >4096 fails
+        let ok_meta = serde_json::json!({
+            "good": "hello",
+            "blank": "   \t\n ",
+            "exact": "x".repeat(4096),
+            "too_long": "x".repeat(4097),
+        });
+        assert_eq!(subagent_metadata_text(&ok_meta, "good"), Some("hello"));
+        assert_eq!(subagent_metadata_text(&ok_meta, "blank"), None);
+        assert_eq!(subagent_metadata_text(&ok_meta, "exact").map(str::len), Some(4096));
+        assert_eq!(subagent_metadata_text(&ok_meta, "too_long"), None);
+        assert_eq!(subagent_metadata_text(&ok_meta, "missing"), None);
+
+        // read_subagent_metadata: missing -> Ok(None), valid -> Ok(Some), exact cap -> Ok, over cap -> Err
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(read_subagent_metadata(&tmp.path().join("nope.json")).unwrap().is_none());
+
+        let valid_p = tmp.path().join("meta.json");
+        fs::write(&valid_p, r#"{"agent":"helper"}"#).unwrap();
+        let parsed = read_subagent_metadata(&valid_p).unwrap().unwrap();
+        assert_eq!(parsed["agent"], "helper");
+
+        let exact_cap_p = tmp.path().join("exact_cap.json");
+        let pad_len = (MAX_SUBAGENT_METADATA_BYTES as usize) - 8;
+        let exact_json = format!("{{\"k\":\"{}\"}}", "a".repeat(pad_len));
+        assert_eq!(exact_json.len() as u64, MAX_SUBAGENT_METADATA_BYTES);
+        fs::write(&exact_cap_p, &exact_json).unwrap();
+        assert!(read_subagent_metadata(&exact_cap_p).unwrap().is_some());
+
+        let over_cap_p = tmp.path().join("over_cap.json");
+        let over_json = format!("{{\"k\":\"{}\"}}", "a".repeat(pad_len + 1));
+        assert_eq!(over_json.len() as u64, MAX_SUBAGENT_METADATA_BYTES + 1);
+        fs::write(&over_cap_p, &over_json).unwrap();
+        assert!(read_subagent_metadata(&over_cap_p).is_err());
+
+        // merge_qwen_fragments: appends parts, updates usageMetadata & missing model, advances timestamp
+        let mut base = serde_json::json!({"message": {"parts": [{"text": "p1"}]}, "model": "", "usageMetadata": {"totalTokenCount": 10}, "timestamp": "2026-01-01T00:00:01Z"});
+        merge_qwen_fragments(&mut base, serde_json::json!({"message": {"parts": [{"text": "p2"}]}, "model": "qwen-coder", "usageMetadata": {"totalTokenCount": 25}, "timestamp": "2026-01-01T00:00:05Z"}));
+        assert_eq!(base["message"]["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(base["model"], "qwen-coder");
+        assert_eq!(base["usageMetadata"]["totalTokenCount"], 25);
+        assert_eq!(base["timestamp"], "2026-01-01T00:00:05Z");
+
+        // looks_like_native_root: empty dir is false; dir with projects/ is true
+        let empty_dir = tmp.path().join("empty_qwen");
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert!(!QwenConnector::looks_like_native_root(&empty_dir));
+        fs::create_dir_all(empty_dir.join("projects")).unwrap();
+        assert!(QwenConnector::looks_like_native_root(&empty_dir));
+    }
 }

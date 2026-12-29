@@ -1725,3 +1725,182 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod n93_token_usage_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn n93_qwen_tool_call_count_prefers_cass_metadata_and_filters_blank_names() {
+        let from_cass = json!({
+            "cass": { "tool_call_count": 3 },
+            "message": { "parts": [{ "functionCall": { "name": "read" } }] }
+        });
+        assert_eq!(qwen_tool_call_count(&from_cass), 3);
+
+        let clamped = json!({
+            "cass": { "tool_call_count": u64::MAX }
+        });
+        assert_eq!(qwen_tool_call_count(&clamped), u32::MAX);
+
+        let from_parts = json!({
+            "message": {
+                "parts": [
+                    { "functionCall": { "name": "search" } },
+                    { "functionCall": { "name": "   " } },
+                    { "functionCall": { "name": "" } },
+                    { "functionCall": { "name": "write" } },
+                    { "text": "no function call" }
+                ]
+            }
+        });
+        assert_eq!(qwen_tool_call_count(&from_parts), 2);
+    }
+
+    #[test]
+    fn n93_qwen_tokens_non_assistant_role_skips_usage_extraction() {
+        let extra = json!({
+            "model": "qwen-max",
+            "cass": { "tool_call_count": 1 },
+            "usageMetadata": {
+                "promptTokenCount": 120,
+                "candidatesTokenCount": 40
+            }
+        });
+        let extracted = extract_qwen_tokens(&extra, "user");
+        assert_eq!(extracted.model_name.as_deref(), Some("qwen-max"));
+        assert!(extracted.has_tool_calls);
+        assert_eq!(extracted.tool_call_count, 1);
+        assert_eq!(extracted.input_tokens, None);
+        assert_eq!(extracted.output_tokens, None);
+        assert_eq!(extracted.cache_read_tokens, None);
+        assert_eq!(extracted.thinking_tokens, None);
+        assert!(!extracted.has_token_data());
+    }
+
+    #[test]
+    fn n93_qwen_tokens_enforces_cached_subset_boundary_and_rejects_zero_aux_only() {
+        let exact = json!({
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "cachedContentTokenCount": 100,
+                "candidatesTokenCount": 25
+            }
+        });
+        let exact_res = extract_qwen_tokens(&exact, "assistant");
+        assert_eq!(exact_res.input_tokens, Some(0));
+        assert_eq!(exact_res.cache_read_tokens, Some(100));
+        assert_eq!(exact_res.output_tokens, Some(25));
+        assert_eq!(exact_res.data_source, TokenDataSource::Api);
+
+        let over = json!({
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "cachedContentTokenCount": 101,
+                "candidatesTokenCount": 25
+            }
+        });
+        let over_res = extract_qwen_tokens(&over, "assistant");
+        assert_eq!(over_res.input_tokens, Some(100));
+        assert_eq!(over_res.cache_read_tokens, None);
+        assert_eq!(over_res.output_tokens, Some(25));
+
+        let zero_aux = json!({
+            "usageMetadata": {
+                "cachedContentTokenCount": 0,
+                "toolUsePromptTokenCount": 0
+            }
+        });
+        let zero_res = extract_qwen_tokens(&zero_aux, "assistant");
+        assert_eq!(zero_res.input_tokens, None);
+        assert_eq!(zero_res.cache_read_tokens, None);
+        assert!(!zero_res.has_token_data());
+
+        let pos_aux = json!({
+            "usageMetadata": {
+                "cachedContentTokenCount": 12,
+                "toolUsePromptTokenCount": 5
+            }
+        });
+        let pos_res = extract_qwen_tokens(&pos_aux, "assistant");
+        assert_eq!(pos_res.cache_read_tokens, Some(12));
+        assert_eq!(pos_res.input_tokens, Some(5));
+        assert_eq!(pos_res.data_source, TokenDataSource::Api);
+    }
+
+    #[test]
+    fn n93_qwen_tokens_adds_thoughts_only_when_total_proves_disjoint() {
+        let disjoint = json!({
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 20,
+                "thoughtsTokenCount": 30,
+                "totalTokenCount": 150
+            }
+        });
+        let d = extract_qwen_tokens(&disjoint, "assistant");
+        assert_eq!(d.output_tokens, Some(50));
+        assert_eq!(d.thinking_tokens, None);
+
+        let overlapping = json!({
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 20,
+                "thoughtsTokenCount": 30,
+                "totalTokenCount": 120
+            }
+        });
+        let o = extract_qwen_tokens(&overlapping, "assistant");
+        assert_eq!(o.output_tokens, Some(20));
+        assert_eq!(o.thinking_tokens, None);
+
+        let inconsistent = json!({
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 20,
+                "thoughtsTokenCount": 30,
+                "totalTokenCount": 151
+            }
+        });
+        let inc = extract_qwen_tokens(&inconsistent, "assistant");
+        assert_eq!(inc.output_tokens, Some(20));
+
+        let with_tool = json!({
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 20,
+                "toolUsePromptTokenCount": 10,
+                "thoughtsTokenCount": 30,
+                "totalTokenCount": 160
+            }
+        });
+        let wt = extract_qwen_tokens(&with_tool, "assistant");
+        assert_eq!(wt.input_tokens, Some(110));
+        assert_eq!(wt.output_tokens, Some(50));
+    }
+
+    #[test]
+    fn n93_qwen_tokens_prefers_native_over_legacy_and_handles_i64_overflow() {
+        let both = json!({
+            "usageMetadata": { "promptTokenCount": 50, "candidatesTokenCount": 10 },
+            "tokens": { "input": 999, "output": 888 }
+        });
+        let res = extract_qwen_tokens(&both, "assistant");
+        assert_eq!(res.input_tokens, Some(50));
+        assert_eq!(res.output_tokens, Some(10));
+
+        let overflow = json!({
+            "tokens": { "input": i64::MAX, "tool": 1 }
+        });
+        let ov = extract_qwen_tokens(&overflow, "assistant");
+        assert_eq!(ov.input_tokens, None);
+    }
+
+    #[test]
+    fn n93_estimate_tokens_from_content_user_floor_division() {
+        let u = estimate_tokens_from_content("abcdefghij", "user");
+        assert_eq!(u.data_source, TokenDataSource::Estimated);
+        assert_eq!(u.input_tokens, Some(2));
+    }
+}

@@ -798,3 +798,29 @@ pub(super) fn coalesce(messages: &mut Vec<NormalizedMessage>) {
     }
     *messages = output;
 }
+#[cfg(test)]
+mod wave_n93_internal_oracles {
+    use super::*;
+    use serde_json::json;
+
+    /// Kills N92-BH-FAD-019 (codex/completed_items.rs:39):
+    /// `cached_input_tokens` alone must cause `CodexTokenCounts::from_block`
+    /// to return `Some(...)` (protects `|| counts.cached.is_some()`).
+    #[test]
+    fn n93_019_cached_only_token_block_returns_some() {
+        let block = json!({ "cached_input_tokens": 42 });
+        let counts = CodexTokenCounts::from_block(&block)
+            .expect("cached_input_tokens alone must produce Some(CodexTokenCounts)");
+        assert_eq!(counts.cached, Some(42));
+        assert_eq!(counts.input, None);
+        assert_eq!(counts.output, None);
+
+        let att = counts.attachment();
+        assert_eq!(att.get("cached_input_tokens").and_then(Value::as_i64), Some(42));
+    }
+
+    #[test]
+    fn n93_019_empty_token_block_returns_none() {
+        assert!(CodexTokenCounts::from_block(&json!({})).is_none());
+    }
+}

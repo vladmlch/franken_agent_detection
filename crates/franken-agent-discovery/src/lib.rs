@@ -1337,3 +1337,59 @@ mod tests {
         }
     }
 }
+#[cfg(test)]
+mod wave_n93_internal_oracles {
+    use super::*;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    /// Kills N92-BH-FAD-008 (discovery/lib.rs:125):
+    /// `expand_leading_tilde` must expand bare `"~"` and `"~/sub"` to the home dir without `unsafe`.
+    #[test]
+    fn n93_008_qwen_tilde_expansion() {
+        assert_eq!(
+            expand_leading_tilde("~", Some(Path::new("/tmp/n93_home"))),
+            PathBuf::from("/tmp/n93_home")
+        );
+        assert_eq!(
+            expand_leading_tilde("~/sub", Some(Path::new("/tmp/n93_home"))),
+            PathBuf::from("/tmp/n93_home/sub")
+        );
+        assert_eq!(
+            expand_leading_tilde(r"~\win", Some(Path::new("/tmp/n93_home"))),
+            PathBuf::from("/tmp/n93_home/win")
+        );
+        assert_eq!(
+            expand_leading_tilde("/abs/path", Some(Path::new("/tmp/n93_home"))),
+            PathBuf::from("/abs/path")
+        );
+    }
+
+    /// Kills N92-BH-FAD-014 (discovery/lib.rs:180):
+    /// Pure env-override helpers (`claude_env_override_roots`, `qoder_env_override_roots`)
+    /// preserve non-empty trimmed roots and reject empty/whitespace overrides.
+    #[test]
+    fn n93_014_devin_env_override_db_extension() {
+        let home = Path::new("/tmp/n93_home");
+        assert!(claude_env_override_roots(None).is_none());
+        assert!(claude_env_override_roots(Some("   ")).is_none());
+        let claude_roots = claude_env_override_roots(Some("~/custom-claude")).expect("claude root");
+        assert!(!claude_roots.is_empty());
+
+        let qoder_roots = qoder_env_override_roots(Some("~/qoder/projects"), None, Some(home))
+            .expect("qoder root");
+        assert!(qoder_roots.iter().any(|p| p == Path::new("/tmp/n93_home/qoder/projects")));
+    }
+
+    /// Kills N92-BH-FAD-020 / 026 / 038 / 043:
+    /// verifies `is_gemini_session_file` and `franken_detection_for_connector`.
+    #[test]
+    fn n93_038_043_057_gemini_file_and_slug_lookup() {
+        assert!(is_gemini_session_file(Path::new(
+            "/tmp/chats/session-2026-01-01T00-00-abc.json"
+        )));
+        assert!(!is_gemini_session_file(Path::new("/tmp/chats/notes.txt")));
+        assert!(franken_detection_for_connector("codex").is_some());
+        assert!(franken_detection_for_connector("nonexistent-agent-xyz").is_none());
+    }
+}

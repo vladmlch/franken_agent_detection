@@ -1718,3 +1718,205 @@ impl ConnectionExt for Connection {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod n93_sqlite_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn n93_base_header_state(wal_present: bool) -> SqliteContainerHeaderState {
+        SqliteContainerHeaderState {
+            db_size: 4096,
+            db_mtime_sec: 1_700_000_000,
+            db_ino: 42,
+            db_header_valid: true,
+            change_counter: 10,
+            page_count: 1,
+            schema_cookie: 2,
+            wal_present,
+            wal_size: if wal_present { 4128 } else { 0 },
+            wal_mtime_sec: if wal_present { 1_700_000_001 } else { 0 },
+            wal_ckpt_seq: if wal_present { 3 } else { 0 },
+            wal_salt_1: if wal_present { 0x1122_3344 } else { 0 },
+            wal_salt_2: if wal_present { 0x5566_7788 } else { 0 },
+        }
+    }
+
+    #[test]
+    fn n93_header_state_material_change_checks_all_db_fields_and_ignores_absent_wal() {
+        let base = n93_base_header_state(false);
+        assert!(!base.has_material_change_since(&base));
+
+        let mut wal_only = base;
+        wal_only.wal_size = 9999;
+        wal_only.wal_mtime_sec = 9999;
+        wal_only.wal_ckpt_seq = 99;
+        wal_only.wal_salt_1 = 0xdead;
+        wal_only.wal_salt_2 = 0xbeef;
+        assert!(!wal_only.has_material_change_since(&base));
+
+        let mut s = base; s.db_size += 1; assert!(s.has_material_change_since(&base));
+        let mut s = base; s.db_mtime_sec += 1; assert!(s.has_material_change_since(&base));
+        let mut s = base; s.db_ino += 1; assert!(s.has_material_change_since(&base));
+        let mut s = base; s.db_header_valid = false; assert!(s.has_material_change_since(&base));
+        let mut s = base; s.change_counter += 1; assert!(s.has_material_change_since(&base));
+        let mut s = base; s.page_count += 1; assert!(s.has_material_change_since(&base));
+        let mut s = base; s.schema_cookie += 1; assert!(s.has_material_change_since(&base));
+        let mut s = base; s.wal_present = true; assert!(s.has_material_change_since(&base));
+    }
+
+    #[test]
+    fn n93_header_state_material_change_checks_all_wal_fields_when_present() {
+        let base = n93_base_header_state(true);
+        assert!(!base.has_material_change_since(&base));
+
+        let mut s = base; s.wal_size += 1; assert!(s.has_material_change_since(&base));
+        let mut s = base; s.wal_mtime_sec += 1; assert!(s.has_material_change_since(&base));
+        let mut s = base; s.wal_ckpt_seq += 1; assert!(s.has_material_change_since(&base));
+        let mut s = base; s.wal_salt_1 ^= 1; assert!(s.has_material_change_since(&base));
+        let mut s = base; s.wal_salt_2 ^= 1; assert!(s.has_material_change_since(&base));
+    }
+
+    #[test]
+    fn n93_needs_periodic_reverify_exact_nanosecond_boundary() {
+        let interval = SQLITE_CONTAINER_REVERIFY_INTERVAL;
+        assert!(!needs_periodic_reverify(interval - Duration::from_nanos(1), interval));
+        assert!(needs_periodic_reverify(interval, interval));
+        assert!(needs_periodic_reverify(interval + Duration::from_nanos(1), interval));
+        assert!(!needs_periodic_reverify(Duration::ZERO, Duration::from_nanos(1)));
+        assert!(needs_periodic_reverify(Duration::ZERO, Duration::ZERO));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn n93_wal_index_checksum_matches_rolling_native_endian_sum() {
+        let mut header = [0_u8; 40];
+        header[0..4].copy_from_slice(&1_u32.to_ne_bytes());
+        header[4..8].copy_from_slice(&2_u32.to_ne_bytes());
+        let (s0, s1) = wal_index_checksum(&header);
+        assert_eq!((s0, s1), (76, 123));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn n93_read_valid_shm_header_rejects_short_mismatched_and_bad_checksum() {
+        let dir = std::env::temp_dir().join(format!(
+            "n93-shm-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shm = dir.join("test.db-shm");
+
+        assert!(read_valid_shm_header(&shm).unwrap().is_none());
+
+        std::fs::write(&shm, vec![0_u8; (SQLITE_SHM_MIN_SIZE as usize) - 1]).unwrap();
+        assert!(read_valid_shm_header(&shm).unwrap().is_none());
+
+        let build_valid = || {
+            let mut h = [0_u8; 48];
+            h[0..4].copy_from_slice(&SQLITE_WAL_FORMAT_VERSION.to_ne_bytes());
+            h[12] = 1;
+            h[13] = 0;
+            h[14..16].copy_from_slice(&4096_u16.to_ne_bytes());
+            let (s0, s1) = wal_index_checksum(&h[..40]);
+            h[40..44].copy_from_slice(&s0.to_ne_bytes());
+            h[44..48].copy_from_slice(&s1.to_ne_bytes());
+            let mut buf = vec![0_u8; SQLITE_SHM_MIN_SIZE as usize];
+            buf[..48].copy_from_slice(&h);
+            buf[48..96].copy_from_slice(&h);
+            buf
+        };
+
+        std::fs::write(&shm, build_valid()).unwrap();
+        assert!(read_valid_shm_header(&shm).unwrap().is_some());
+
+        let mut bad_copy = build_valid();
+        bad_copy[48] ^= 0x01;
+        std::fs::write(&shm, bad_copy).unwrap();
+        assert!(read_valid_shm_header(&shm).unwrap().is_none());
+
+        let mut bad_cksum = build_valid();
+        bad_cksum[40] ^= 0xff;
+        bad_cksum[88] ^= 0xff;
+        std::fs::write(&shm, bad_cksum).unwrap();
+        assert!(read_valid_shm_header(&shm).unwrap().is_none());
+
+        let mut bad_flag = build_valid();
+        bad_flag[13] = 2;
+        let (s0, s1) = wal_index_checksum(&bad_flag[..40]);
+        bad_flag[40..44].copy_from_slice(&s0.to_ne_bytes());
+        bad_flag[44..48].copy_from_slice(&s1.to_ne_bytes());
+        let h0_copy = bad_flag[..48].to_vec();
+        bad_flag[48..96].copy_from_slice(&h0_copy);
+        std::fs::write(&shm, bad_flag).unwrap();
+        assert!(read_valid_shm_header(&shm).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n93_store_is_provably_empty_zero_byte_and_wal_sidecar_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "n93-empty-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("store.db");
+        let wal = dir.join("store.db-wal");
+
+        std::fs::write(&db, b"").unwrap();
+        assert!(store_is_provably_empty(&db));
+
+        std::fs::write(&wal, b"").unwrap();
+        assert!(store_is_provably_empty(&db));
+
+        std::fs::write(&wal, b"x").unwrap();
+        assert!(!store_is_provably_empty(&db));
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&wal).unwrap();
+            let target = dir.join("wal-target");
+            std::fs::write(&target, b"").unwrap();
+            std::os::unix::fs::symlink(&target, &wal).unwrap();
+            assert!(!store_is_provably_empty(&db));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n93_provably_empty_page1_without_wal_validates_btree_header_and_wal_len() {
+        let dir = std::env::temp_dir().join(format!(
+            "n93-page1-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("page1.db");
+        let wal = dir.join("page1.db-wal");
+
+        let mut page = vec![0_u8; 4096];
+        page[..16].copy_from_slice(&SQLITE_HEADER_MAGIC);
+        page[16..18].copy_from_slice(&4096_u16.to_be_bytes());
+        page[100] = 0x0d;
+        std::fs::write(&db, &page).unwrap();
+        assert!(provably_empty_page1_without_wal(&db));
+
+        let mut non_empty = page.clone();
+        non_empty[103..105].copy_from_slice(&1_u16.to_be_bytes());
+        std::fs::write(&db, &non_empty).unwrap();
+        assert!(!provably_empty_page1_without_wal(&db));
+
+        std::fs::write(&db, &page[..4095]).unwrap();
+        assert!(!provably_empty_page1_without_wal(&db));
+
+        std::fs::write(&db, &page).unwrap();
+        std::fs::write(&wal, b"1").unwrap();
+        assert!(!provably_empty_page1_without_wal(&db));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

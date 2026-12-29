@@ -1369,3 +1369,131 @@ mod tests {
         assert_eq!(ticks.load(Ordering::Relaxed), 3);
     }
 }
+
+#[cfg(test)]
+mod n93_a04_005_tests {
+    use super::*;
+    use std::io::ErrorKind;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn admit_rollout_len_respects_exact_budget_boundary() {
+        assert!(admit_rollout_len(100, 100).is_ok());
+        assert_eq!(
+            admit_rollout_len(101, 100)
+                .expect_err("len == budget + 1 must be rejected")
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        assert!(admit_rollout_len(0, 1).is_ok());
+    }
+
+    #[test]
+    fn codex_rollout_byte_budget_is_at_least_one() {
+        assert!(codex_rollout_byte_budget() >= 1);
+    }
+
+    #[test]
+    fn rollout_session_path_normalizes_json_jsonl_and_zst_variants() {
+        let expected = PathBuf::from("/tmp/sessions/rollout-1");
+        assert_eq!(
+            rollout_session_path(Path::new("/tmp/sessions/rollout-1.jsonl")),
+            expected
+        );
+        assert_eq!(
+            rollout_session_path(Path::new("/tmp/sessions/rollout-1.json")),
+            expected
+        );
+        assert_eq!(
+            rollout_session_path(Path::new("/tmp/sessions/rollout-1.jsonl.zst")),
+            expected
+        );
+    }
+
+    #[cfg(feature = "codex-zstd")]
+    mod zstd_frame_tests {
+        use super::*;
+        use std::io::Cursor;
+
+        fn skippable_frame(payload: &[u8]) -> Vec<u8> {
+            let mut buf = Vec::with_capacity(8 + payload.len());
+            buf.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf.extend_from_slice(payload);
+            buf
+        }
+
+        #[test]
+        fn walk_zstd_declared_len_start_at_or_past_end_returns_none() {
+            let data = b"hello".to_vec();
+            let mut cur = Cursor::new(data);
+            assert_eq!(walk_zstd_declared_len(&mut cur, 5).unwrap(), None);
+            assert_eq!(walk_zstd_declared_len(&mut cur, 10).unwrap(), None);
+        }
+
+        #[test]
+        fn walk_zstd_declared_len_short_non_zstd_prefix_returns_none() {
+            let mut cur = Cursor::new(b"hi".to_vec());
+            assert_eq!(walk_zstd_declared_len(&mut cur, 0).unwrap(), None);
+        }
+
+        #[test]
+        fn walk_zstd_declared_len_truncated_zstd_magic_prefix_is_unexpected_eof() {
+            let mut cur = Cursor::new(vec![0x28, 0xB5]);
+            assert_eq!(
+                walk_zstd_declared_len(&mut cur, 0)
+                    .expect_err("truncated zstd magic prefix must fail")
+                    .kind(),
+                ErrorKind::UnexpectedEof
+            );
+        }
+
+        #[test]
+        fn walk_zstd_declared_len_skippable_only_stream_returns_none() {
+            let mut cur = Cursor::new(skippable_frame(&[0xAA, 0xBB]));
+            assert_eq!(walk_zstd_declared_len(&mut cur, 0).unwrap(), None);
+        }
+
+        #[test]
+        fn walk_zstd_declared_len_skippable_payload_exceeding_remaining_is_unexpected_eof() {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+            buf.extend_from_slice(&10u32.to_le_bytes());
+            buf.extend_from_slice(&[0xAA, 0xBB]);
+            let mut cur = Cursor::new(buf);
+            assert_eq!(
+                walk_zstd_declared_len(&mut cur, 0)
+                    .expect_err("skippable payload past EOF must fail")
+                    .kind(),
+                ErrorKind::UnexpectedEof
+            );
+        }
+
+        #[test]
+        fn walk_zstd_declared_len_skippable_followed_by_invalid_magic_is_invalid_data() {
+            let mut buf = skippable_frame(&[0xAA, 0xBB]);
+            buf.extend_from_slice(&0xDEADBEEFu32.to_le_bytes());
+            let mut cur = Cursor::new(buf);
+            assert_eq!(
+                walk_zstd_declared_len(&mut cur, 0)
+                    .expect_err("invalid magic after skippable frame must fail")
+                    .kind(),
+                ErrorKind::InvalidData
+            );
+        }
+
+        #[test]
+        fn walk_zstd_declared_len_skippable_truncated_size_header_is_unexpected_eof() {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+            buf.extend_from_slice(&[0x02, 0x00]);
+            let mut cur = Cursor::new(buf);
+            assert_eq!(
+                walk_zstd_declared_len(&mut cur, 0)
+                    .expect_err("truncated skippable size header must fail")
+                    .kind(),
+                ErrorKind::UnexpectedEof
+            );
+        }
+    }
+}

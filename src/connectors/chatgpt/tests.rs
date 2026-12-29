@@ -1759,3 +1759,29 @@ fn wave_n8_chatgpt_mutation_killers() {
         assert!(!ChatGptConnector::chatgpt_key_file_mode_is_safe(&unsafe_p));
     }
 }
+
+// --- N93-A04-002: flatten_typed_content boundary tests ---
+#[test]
+fn n93_a04_002_flatten_typed_content_tool_use_cap() {
+    const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+    let payload = serde_json::json!({
+        "type": "tool_use",
+        "name": "probe",
+        "content": "a".repeat(MAX_OUTPUT_BYTES),
+    });
+    let flattened = ChatGptConnector::flatten_typed_content(&payload);
+    assert_eq!(flattened.len(), MAX_OUTPUT_BYTES);
+    assert!(!flattened.ends_with('\n'));
+}
+
+#[test]
+fn n93_a04_002_flatten_typed_content_remaining_budget() {
+    const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+    let payload = serde_json::json!([
+        "a".repeat(MAX_OUTPUT_BYTES - 10),
+        "b".repeat(50),
+    ]);
+    let flattened = ChatGptConnector::flatten_typed_content(&payload);
+    assert_eq!(flattened.len(), MAX_OUTPUT_BYTES);
+    assert!(flattened.ends_with(&format!("\n{}", "b".repeat(9))));
+}

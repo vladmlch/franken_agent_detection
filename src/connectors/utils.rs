@@ -1426,3 +1426,90 @@ mod tests {
         assert!(invocations[0].raw_name.is_none());
     }
 }
+
+#[cfg(test)]
+mod n93_a10_005_tests {
+    use super::*;
+
+    #[test]
+    fn n93_resolve_existing_ancestor_virtual_source_file_preserves_child() {
+        // Kills line 138 EQ_TO_NE: kind == ExistingPathKind::VirtualSource.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_file = dir.path().join("store.sqlite");
+        std::fs::write(&db_file, b"sqlite").expect("write db file");
+        let canonical_db = std::fs::canonicalize(&db_file).expect("canonicalize db");
+
+        let virtual_child = db_file.join("session-1");
+        let resolved =
+            resolve_existing_ancestor(&virtual_child, ExistingPathKind::VirtualSource)
+                .expect("virtual child under existing file must resolve");
+        assert_eq!(resolved, canonical_db.join("session-1"));
+    }
+
+    #[test]
+    fn n93_resolve_existing_ancestor_virtual_source_dir_still_normalizes_dotdot() {
+        // Kills line 140 BOOL_AND_OR: `&& std::fs::metadata(&resolved_ancestor)?.is_file()`.
+        // When resolved_ancestor is a directory (is_file() == false) and remainder is non-empty
+        // ("sub/.."), mutating the trailing `&&` to `||` triggers the early return and leaves
+        // `..` un-normalized.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canonical_dir = std::fs::canonicalize(dir.path()).expect("canonicalize dir");
+        let unnormalized = dir.path().join("sub").join("..");
+
+        let resolved =
+            resolve_existing_ancestor(&unnormalized, ExistingPathKind::VirtualSource)
+                .expect("directory with sub/.. must resolve");
+        assert!(
+            !resolved
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "expected '..' to be normalized away, got: {}",
+            resolved.display()
+        );
+        assert_eq!(resolved, canonical_dir);
+    }
+
+    #[test]
+    fn n93_percent_decode_utf8_rejects_truncated_escape_at_exact_tail() {
+        // Kills line 426 REL_LT_LE: `pos + 2 < bytes.len()` -> `<=` (panics on bytes[pos + 2]).
+        assert_eq!(percent_decode_utf8("%2"), "%2");
+        assert_eq!(percent_decode_utf8("abc%2"), "abc%2");
+        assert_eq!(percent_decode_utf8("%"), "%");
+        assert_eq!(percent_decode_utf8("%41%20B"), "A B");
+    }
+
+    #[test]
+    fn n93_normalize_epoch_f64_handles_zero_and_negative_without_scaling() {
+        // Covers line 488 REL_LT_LE (note: at f == 0.0, f and f * 1000.0 are both 0.0,
+        // so `f < 0.0` vs `f <= 0.0` is semantically equivalent).
+        assert_eq!(normalize_epoch_f64(0.0), Some(0));
+        assert_eq!(normalize_epoch_f64(-0.0), Some(0));
+        assert_eq!(normalize_epoch_f64(-1.5), Some(-2));
+        assert_eq!(normalize_epoch_f64(1.5), Some(1_500));
+    }
+
+    #[test]
+    fn n93_normalize_epoch_f64_exact_seconds_to_millis_boundary() {
+        // Kills line 490 REL_LT_LE: `f < 100_000_000_000.0` -> `<=`.
+        assert_eq!(
+            normalize_epoch_f64(100_000_000_000.0),
+            Some(100_000_000_000)
+        );
+        assert_eq!(
+            normalize_epoch_f64(99_999_999_999.0),
+            Some(99_999_999_999_000)
+        );
+    }
+
+    #[test]
+    fn n93_normalize_epoch_f64_rejects_exact_i64_upper_exclusive_bound() {
+        // Kills line 500 REL_GE_GT: `rounded >= I64_UPPER_EXCL` -> `>`.
+        // For this IEEE-754 value, (exact_upper / 1_000_000.0).round() == 2^63.
+        let exact_upper = 9_223_372_036_854_775_808.0_f64 * 1_000_000.0;
+        assert_eq!(
+            (exact_upper / 1_000_000.0).round(),
+            9_223_372_036_854_775_808.0
+        );
+        assert_eq!(normalize_epoch_f64(exact_upper), None);
+    }
+}

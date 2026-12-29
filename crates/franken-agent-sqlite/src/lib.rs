@@ -1920,3 +1920,137 @@ mod n93_sqlite_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod n93_a04_006_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "n93-a04-006-{label}-{}-{seq}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn read_valid_wal_header_empty_wal_returns_empty_variant() {
+        let dir = temp_test_dir("wal-empty");
+        let wal = dir.join("empty.db-wal");
+        std::fs::write(&wal, []).unwrap();
+        assert!(matches!(
+            read_valid_wal_header(&wal).unwrap(),
+            Some(WalHeaderInfo::Empty)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_valid_wal_header_exact_header_size_vs_one_byte_short() {
+        let dir = temp_test_dir("wal-exact");
+        let db = dir.join("real.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE t(x INTEGER PRIMARY KEY);
+             INSERT INTO t VALUES (1);",
+        )
+        .unwrap();
+        let real_wal = sidecar_path(&db, "-wal");
+        let wal_bytes = std::fs::read(&real_wal).expect("WAL file must exist after WAL write");
+        assert!(wal_bytes.len() >= SQLITE_WAL_HEADER_SIZE);
+
+        let exact_wal = dir.join("exact.db-wal");
+        std::fs::write(&exact_wal, &wal_bytes[..SQLITE_WAL_HEADER_SIZE]).unwrap();
+        assert!(
+            read_valid_wal_header(&exact_wal).unwrap().is_some(),
+            "WAL file of exact SQLITE_WAL_HEADER_SIZE must be accepted"
+        );
+
+        let short_wal = dir.join("short.db-wal");
+        std::fs::write(&short_wal, &wal_bytes[..SQLITE_WAL_HEADER_SIZE - 1]).unwrap();
+        assert!(
+            read_valid_wal_header(&short_wal).unwrap().is_none(),
+            "WAL file shorter than SQLITE_WAL_HEADER_SIZE must return None"
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_valid_wal_header_missing_file_returns_none() {
+        let dir = temp_test_dir("wal-missing");
+        let wal = dir.join("missing.db-wal");
+        assert!(read_valid_wal_header(&wal).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_stable_stamp_distinguishes_absent_and_modified_files() {
+        let dir = temp_test_dir("sidecar-stamp");
+        let wal = dir.join("store.db-wal");
+        assert!((sidecar_stable_stamp(&wal).unwrap()) == (None));
+
+        std::fs::write(&wal, b"first-payload").unwrap();
+        let s1 = sidecar_stable_stamp(&wal).unwrap();
+        assert!(s1.is_some());
+
+        std::fs::write(&wal, b"second-longer-payload").unwrap();
+        let s2 = sidecar_stable_stamp(&wal).unwrap();
+        assert!(s2.is_some());
+        assert!((s1) != (s2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stable_stamp_detects_container_size_change() {
+        let dir = temp_test_dir("db-stamp");
+        let db = dir.join("store.db");
+        std::fs::write(&db, b"0123456789").unwrap();
+        let s1 = stable_stamp(&db).unwrap().expect("stamp for existing db");
+        std::fs::write(&db, b"0123456789abcdef").unwrap();
+        let s2 = stable_stamp(&db).unwrap().expect("stamp after growth");
+        assert!((s1) != (s2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_sidecar_is_active_false_when_absent_or_zero_bytes() {
+        let dir = temp_test_dir("journal-active");
+        let db = dir.join("store.db");
+        std::fs::write(&db, b"db").unwrap();
+        assert!(!journal_sidecar_is_active(&db));
+
+        let journal = sidecar_path(&db, "-journal");
+        std::fs::write(&journal, []).unwrap();
+        assert!(!journal_sidecar_is_active(&db));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_and_container_sidecar_paths_append_suffix_verbatim() {
+        let dir = temp_test_dir("sidecar-paths");
+        let db = dir.join("sessions.db");
+        std::fs::write(&db, b"db").unwrap();
+        assert_eq!(sidecar_path(&db, "-wal"), dir.join("sessions.db-wal"));
+        assert_eq!(sidecar_path(&db, "-shm"), dir.join("sessions.db-shm"));
+        assert_eq!(
+            container_sidecar_path(&db, "-journal"),
+            canonical_container_path(&db).with_file_name("sessions.db-journal")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

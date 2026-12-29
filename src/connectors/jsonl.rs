@@ -1049,3 +1049,155 @@ mod tests {
         assert!(lines.skipped_oversized());
     }
 }
+
+#[cfg(test)]
+mod n93_a04_007_tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::{BufReader, Cursor, ErrorKind};
+
+    #[test]
+    fn n93_message_requires_both_valid_role_and_content() {
+        // Kills line 51 BOOL_AND_OR: role match && content(value)
+        assert!(!is_recoverable_record(&json!({
+            "type": "message",
+            "id": "m1",
+            "message": { "role": "user" }
+        })));
+        assert!(!is_recoverable_record(&json!({
+            "type": "message",
+            "id": "m2",
+            "message": { "role": "unknown_role", "content": "hello" }
+        })));
+        assert!(is_recoverable_record(&json!({
+            "type": "message",
+            "id": "m3",
+            "message": { "role": "user", "content": "hello" }
+        })));
+    }
+
+    #[test]
+    fn n93_role_typed_record_requires_matching_inner_role_and_valid_message() {
+        // Kills line 67 BOOL_AND_OR: message(inner) && inner.role == Some(role)
+        assert!(!is_recoverable_record(&json!({
+            "type": "user",
+            "message": { "role": "assistant", "content": "mismatch" }
+        })));
+        assert!(!is_recoverable_record(&json!({
+            "type": "user",
+            "message": { "role": "user" }
+        })));
+        assert!(is_recoverable_record(&json!({
+            "type": "assistant",
+            "message": { "role": "assistant", "content": "ok" }
+        })));
+    }
+
+    #[test]
+    fn n93_custom_record_requires_both_id_and_string_custom_type() {
+        // Kills line 82 BOOL_AND_OR: has_id(value) && value.get("customType").is_some_and(Value::is_string)
+        assert!(!is_recoverable_record(&json!({
+            "type": "custom",
+            "id": "c1"
+        })));
+        assert!(!is_recoverable_record(&json!({
+            "type": "custom",
+            "customType": "ext"
+        })));
+        assert!(!is_recoverable_record(&json!({
+            "type": "custom",
+            "id": "c2",
+            "customType": 42
+        })));
+        assert!(is_recoverable_record(&json!({
+            "type": "custom",
+            "id": "c3",
+            "customType": "ext"
+        })));
+    }
+
+    #[test]
+    fn n93_codex_record_requires_both_timestamp_and_valid_payload() {
+        // Kills line 96 BOOL_AND_OR: timestamp && match value.get("type") ...
+        assert!(!is_recoverable_record(&json!({
+            "type": "turn_context",
+            "payload": {}
+        })));
+        assert!(!is_recoverable_record(&json!({
+            "type": "session_meta",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "payload": {}
+        })));
+        assert!(is_recoverable_record(&json!({
+            "type": "turn_context",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "payload": {}
+        })));
+        assert!(is_recoverable_record(&json!({
+            "type": "session_meta",
+            "timestamp": 1700000000,
+            "payload": { "id": "sess-1" }
+        })));
+    }
+
+    #[test]
+    fn n93_reset_scratch_buf_shrinks_only_above_max_retained_capacity() {
+        // Covers line 271 REL_GT_GE (note: Vec::shrink_to(cap) is a no-op when capacity == cap,
+        // so '>' vs '>=' is semantically equivalent on shrink_to(MAX_RETAINED_LINE_BUF)).
+        let mut lines = JsonlLines::new(Cursor::new(&b""[..]));
+        lines.buf.reserve(MAX_RETAINED_LINE_BUF + 1024);
+        assert!(lines.buf.capacity() > MAX_RETAINED_LINE_BUF);
+        lines.reset_scratch_buf();
+        assert!(lines.buf.is_empty());
+        assert!(lines.buf.capacity() <= MAX_RETAINED_LINE_BUF);
+
+        let cap_after = lines.buf.capacity();
+        lines.reset_scratch_buf();
+        assert_eq!(lines.buf.capacity(), cap_after);
+    }
+
+    #[test]
+    fn n93_push_bounded_uses_amortized_reserve_at_max_line_bytes_eight() {
+        // Kills line 283 REL_LT_LE: max_line_bytes < 8 (false at 8 -> reserve(4), cap >= 8;
+        // mutated <= 8 -> reserve_exact(4), cap == 4).
+        let mut buf = Vec::new();
+        JsonlLines::<Cursor<&[u8]>>::push_bounded(&mut buf, 8, b"1234");
+        assert_eq!(buf, b"1234");
+        assert!(
+            buf.capacity() >= 8,
+            "expected amortized reserve() capacity >= 8 at max_line_bytes=8, got {}",
+            buf.capacity()
+        );
+    }
+
+    #[test]
+    fn n93_drain_oversized_line_increments_bytes_read_and_enforces_byte_limit() {
+        // Kills line 332 SAT_ADD_SUB: self.bytes_read = self.bytes_read.saturating_add(len as u64).
+        let mut input = vec![b'a'; 128];
+        input.push(b'\n');
+        let reader = BufReader::with_capacity(32, Cursor::new(input));
+        let mut lines = JsonlLines::new(reader)
+            .with_max_line_bytes(16)
+            .with_byte_limit(64);
+        let err = lines
+            .next()
+            .expect("expected FileTooLarge error during oversized drain")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FileTooLarge);
+        assert!(lines.next().is_none());
+    }
+
+    #[test]
+    fn n93_pending_cr_lf_increments_bytes_read_at_exact_byte_limit() {
+        // Kills line 378 SAT_ADD_SUB: self.bytes_read = self.bytes_read.saturating_add(1)
+        // when CRLF is split across fill_buf boundaries ("abc\r" then "\n").
+        let reader = BufReader::with_capacity(4, Cursor::new(&b"abc\r\n"[..]));
+        let mut lines = JsonlLines::new(reader).with_byte_limit(4);
+        let err = lines
+            .next()
+            .expect("expected FileTooLarge error on 5th byte ('\n')")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FileTooLarge);
+        assert!(lines.next().is_none());
+    }
+}

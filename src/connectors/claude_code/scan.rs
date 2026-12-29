@@ -430,3 +430,97 @@ pub(super) fn scan_claude_with_readers<R: BufRead>(
 
     failures.finish()
 }
+
+#[cfg(test)]
+mod n93_a04_004_tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    #[derive(Clone, Default)]
+    struct CaptureSubscriber {
+        messages: Arc<Mutex<Vec<String>>>,
+    }
+    struct MessageVisitor<'a>(&'a mut Vec<String>);
+    impl Visit for MessageVisitor<'_> {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" { self.0.push(format!("{value:?}")); }
+        }
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "message" { self.0.push(value.to_string()); }
+        }
+    }
+    impl Subscriber for CaptureSubscriber {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool { true }
+        fn new_span(&self, _span: &Attributes<'_>) -> Id { Id::from_u64(1) }
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut msgs = self.messages.lock().unwrap();
+            let mut visitor = MessageVisitor(&mut msgs);
+            event.record(&mut visitor);
+        }
+        fn enter(&self, _span: &Id) {}
+        fn exit(&self, _span: &Id) {}
+    }
+
+    fn write_json(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() { fs::create_dir_all(parent).unwrap(); }
+        fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn n93_a04_004_dev_fad_045_049_debug_logs_on_third_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects").join("proj");
+        write_json(&projects.join("1.json"), r#"{"messages":[{"role":"user","content":"one"}]}"#);
+        write_json(&projects.join("2.json"), r#"{"messages":[{"role":"user","content":"two"}]}"#);
+        write_json(&projects.join("3.json"), r#"{"messages":[]}"#);
+        let ctx = ScanContext::local_default(dir.path().to_path_buf(), None);
+        let mut hooks = SourceScanHooks::default();
+        let mut convs = Vec::new();
+        let sub = CaptureSubscriber::default();
+        let captured = sub.messages.clone();
+        tracing::subscriber::with_default(sub, || {
+            tracing::callsite::rebuild_interest_cache();
+            scan_claude_with_readers(&ctx, &mut |c| { convs.push(c); Ok(()) }, &[], &mut hooks, &mut |_p| Ok(Cursor::new(Vec::<u8>::new())), &mut |p| fs::read_to_string(p)).unwrap();
+        });
+        let msgs = captured.lock().unwrap();
+        assert_eq!(msgs.iter().filter(|m| m.contains("claude_code found file")).count(), 3);
+        assert_eq!(msgs.iter().filter(|m| m.contains("claude_code no messages extracted")).count(), 1);
+    }
+
+    #[test]
+    fn n93_a04_004_dev_fad_046_exact_100mb_json_not_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("projects").join("proj").join("exact100mb.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let f = fs::File::create(&file).unwrap();
+        f.set_len(100 * 1024 * 1024).unwrap();
+        drop(f);
+        let ctx = ScanContext::local_default(dir.path().to_path_buf(), None);
+        let mut hooks = SourceScanHooks::default();
+        let mut convs = Vec::new();
+        let payload = r#"{"messages":[{"role":"user","content":"boundary ok"}]}"#.to_string();
+        scan_claude_with_readers(&ctx, &mut |c| { convs.push(c); Ok(()) }, &[], &mut hooks, &mut |_p| Ok(Cursor::new(Vec::<u8>::new())), &mut |_p| Ok(payload.clone())).unwrap();
+        assert_eq!(convs.len(), 1);
+    }
+
+    #[test]
+    fn n93_a04_004_dev_fad_047_started_at_min_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("projects").join("proj").join("unordered.json");
+        write_json(&file, r#"{"messages":[{"role":"user","content":"later","timestamp":2000000},{"role":"assistant","content":"earlier","timestamp":1000000}]}"#);
+        let ctx = ScanContext::local_default(dir.path().to_path_buf(), None);
+        let mut hooks = SourceScanHooks::default();
+        let mut convs = Vec::new();
+        scan_claude_with_readers(&ctx, &mut |c| { convs.push(c); Ok(()) }, &[], &mut hooks, &mut |_p| Ok(Cursor::new(Vec::<u8>::new())), &mut |p| fs::read_to_string(p)).unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].started_at, Some(1_000_000_000));
+        assert_eq!(convs[0].ended_at, Some(2_000_000_000));
+    }
+}

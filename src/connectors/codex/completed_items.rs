@@ -824,3 +824,95 @@ mod wave_n93_internal_oracles {
         assert!(CodexTokenCounts::from_block(&json!({})).is_none());
     }
 }
+
+#[cfg(test)]
+mod n93_a04_003_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn usage_record(thread: &str, turn: &str, response: &str) -> Value {
+        json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "thread_id": thread,
+                "turn_id": turn,
+                "response_id": response,
+                "usage": { "input_tokens": 100, "output_tokens": 25 }
+            }
+        })
+    }
+
+    fn reasoning_message(thread: &str, turn: &str, record_type: &str) -> NormalizedMessage {
+        NormalizedMessage {
+            idx: 0,
+            role: "assistant".to_owned(),
+            author: Some("reasoning".to_owned()),
+            created_at: Some(1_700_000_000_000),
+            content: "thinking".to_owned(),
+            extra: json!({
+                "cass": {
+                    "thread_id": thread,
+                    "turn_id": turn,
+                    "record_type": record_type
+                }
+            }),
+            invocations: Vec::new(),
+            snippets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn n93_a04_003_attach_usage_skips_incompatible_reasoning() {
+        let mut history = NativeHistory::default();
+        let mut messages = vec![reasoning_message("thread-1", "turn-OTHER", "item_completed")];
+        let usage = usage_record("thread-1", "turn-1", "resp-1");
+        history.attach_usage(&usage, Some(1_700_000_000_123), &mut messages);
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].extra.pointer("/cass/token_usage").is_none());
+        assert_eq!(messages[1].extra.pointer("/cass/usage_only").and_then(Value::as_bool), Some(true));
+    }
+
+    #[test]
+    fn n93_a04_003_attach_usage_targets_only_item_completed_reasoning() {
+        let mut history_ok = NativeHistory::default();
+        let mut messages_ok = vec![reasoning_message("thread-1", "turn-1", "item_completed")];
+        let usage = usage_record("thread-1", "turn-1", "resp-1");
+        history_ok.attach_usage(&usage, Some(1_700_000_000_123), &mut messages_ok);
+        assert_eq!(messages_ok.len(), 1);
+        assert_eq!(messages_ok[0].extra.pointer("/cass/usage_response_id").and_then(Value::as_str), Some("resp-1"));
+
+        let mut history_no = NativeHistory::default();
+        let mut messages_no = vec![reasoning_message("thread-1", "turn-1", "response_item")];
+        history_no.attach_usage(&usage, Some(1_700_000_000_123), &mut messages_no);
+        assert_eq!(messages_no.len(), 2);
+        assert_eq!(messages_no[1].extra.pointer("/cass/usage_only").and_then(Value::as_bool), Some(true));
+    }
+
+    #[test]
+    fn n93_a04_003_parse_ignores_zero_completed_at_ms() {
+        let fallback_ms = 1_700_000_000_000_i64;
+        let record = json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "completed_at_ms": 0,
+                "item": {
+                    "type": "AgentMessage",
+                    "id": "item-1",
+                    "content": [{"type": "Text", "text": "hello"}]
+                }
+            }
+        });
+        let messages = parse(&record, Some(fallback_ms));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].created_at, Some(fallback_ms));
+    }
+
+    #[test]
+    fn n93_a04_003_merged_text_empty_or_contained() {
+        assert_eq!(merged_text("summary text", ""), "summary text");
+        assert_eq!(merged_text("alpha beta", "alpha"), "alpha beta");
+        assert_eq!(merged_text("alpha", "beta"), "alpha\nbeta");
+    }
+}

@@ -364,4 +364,118 @@ mod tests {
         let err = verify_snapshot_unchanged(&file, &path, &snap).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     }
+
+    #[test]
+    fn snapshot_matches_rejects_each_single_axis_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("axis.txt");
+        fs::write(&path, "abcd").unwrap();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let base = FileSnapshot::from_metadata(&meta);
+        assert!(base.matches(&meta));
+
+        // Length axis only.
+        let mut wrong_len = base.clone();
+        wrong_len.len = base.len.saturating_add(1);
+        assert!(!wrong_len.matches(&meta));
+
+        // Modified timestamp axis only (shifted value and missing value).
+        let mut wrong_mtime = base.clone();
+        wrong_mtime.modified = base
+            .modified
+            .map(|t| t + std::time::Duration::from_secs(10));
+        assert!(!wrong_mtime.matches(&meta));
+
+        let mut none_mtime = base.clone();
+        none_mtime.modified = None;
+        assert!(!none_mtime.matches(&meta));
+
+        // Non-regular file (directory) is always rejected.
+        let dir_meta = fs::symlink_metadata(dir.path()).unwrap();
+        assert!(!base.matches(&dir_meta));
+
+        #[cfg(unix)]
+        {
+            // Device axis only.
+            let mut wrong_dev = base.clone();
+            wrong_dev.dev = base.dev.wrapping_add(1);
+            assert!(!wrong_dev.matches(&meta));
+
+            // Inode axis only.
+            let mut wrong_ino = base.clone();
+            wrong_ino.ino = base.ino.wrapping_add(1);
+            assert!(!wrong_ino.matches(&meta));
+        }
+    }
+
+    #[test]
+    fn verify_snapshot_detects_same_length_mtime_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mtime.txt");
+        fs::write(&path, "same").unwrap();
+        let file = open_regular_file_no_follow(&path).unwrap();
+        let base_meta = file.metadata().unwrap();
+        let snap = FileSnapshot::from_metadata(&base_meta);
+        verify_snapshot_unchanged(&file, &path, &snap).unwrap();
+
+        let shifted = base_meta.modified().unwrap() + std::time::Duration::from_secs(5);
+        file.set_modified(shifted).unwrap();
+        let after_meta = file.metadata().unwrap();
+        assert_eq!(after_meta.len(), snap.len());
+        assert_ne!(after_meta.modified().ok(), snap.modified);
+
+        let err = verify_snapshot_unchanged(&file, &path, &snap).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_snapshot_detects_fd_vs_path_inode_swap_with_same_len_and_mtime() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapped.txt");
+        let replacement = dir.path().join("replacement.txt");
+        fs::write(&path, "1234").unwrap();
+        let file = open_regular_file_no_follow(&path).unwrap();
+        let before_meta = file.metadata().unwrap();
+        let snap = FileSnapshot::from_metadata(&before_meta);
+
+        fs::write(&replacement, "5678").unwrap();
+        let repl_file = File::open(&replacement).unwrap();
+        repl_file
+            .set_modified(before_meta.modified().unwrap())
+            .unwrap();
+        drop(repl_file);
+
+        let repl_meta = fs::symlink_metadata(&replacement).unwrap();
+        assert_eq!(repl_meta.len(), before_meta.len());
+        assert_ne!(repl_meta.ino(), before_meta.ino());
+
+        fs::rename(&replacement, &path).unwrap();
+        // The opened descriptor still matches the original snapshot, while the
+        // path now points to a different inode.
+        assert!(snap.matches(&file.metadata().unwrap()));
+        assert!(!snap.matches(&fs::symlink_metadata(&path).unwrap()));
+        let err = verify_snapshot_unchanged(&file, &path, &snap).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_snapshot_detects_fd_mismatch_even_when_path_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.txt");
+        let path_b = dir.path().join("b.txt");
+        fs::write(&path_a, "aaaa").unwrap();
+        fs::write(&path_b, "bbbb").unwrap();
+
+        let file_b = open_regular_file_no_follow(&path_b).unwrap();
+        let meta_a = fs::symlink_metadata(&path_a).unwrap();
+        let snap_a = FileSnapshot::from_metadata(&meta_a);
+        // Path matches `snap_a`, but the opened descriptor is `file_b`.
+        assert!(snap_a.matches(&fs::symlink_metadata(&path_a).unwrap()));
+        assert!(!snap_a.matches(&file_b.metadata().unwrap()));
+        let err = verify_snapshot_unchanged(&file_b, &path_a, &snap_a).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    }
 }

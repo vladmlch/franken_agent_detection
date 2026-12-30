@@ -829,3 +829,62 @@ fn parse_bubble_blank_intermediate_fields_do_not_shadow_later_content() {
     let msg = CursorConnector::parse_bubble(&bubble, 0).expect("later fallback used");
     assert_eq!(msg.content, "last fallback body");
 }
+
+// =========================================================================
+// parse_workspace_uri UTF-8 safety & portable drive-prefix tests
+// =========================================================================
+
+#[test]
+fn parse_workspace_uri_handles_multibyte_utf8_without_panic() {
+    assert_eq!(
+        CursorConnector::parse_workspace_uri("file:///é"),
+        Some(std::path::PathBuf::from("/é"))
+    );
+    assert_eq!(
+        CursorConnector::parse_workspace_uri("file:///%C3%A9"),
+        Some(std::path::PathBuf::from("/é"))
+    );
+    assert_eq!(
+        CursorConnector::parse_workspace_uri("file:///é/proj"),
+        Some(std::path::PathBuf::from("/é/proj"))
+    );
+    assert_eq!(
+        CursorConnector::parse_workspace_uri("file:///日本語"),
+        Some(std::path::PathBuf::from("/日本語"))
+    );
+}
+
+#[test]
+fn parse_workspace_uri_normalizes_windows_drive_prefix_portably() {
+    assert_eq!(
+        CursorConnector::parse_workspace_uri("file:///C:/Users/dev/app"),
+        Some(std::path::PathBuf::from("C:/Users/dev/app"))
+    );
+    assert_eq!(
+        CursorConnector::parse_workspace_uri("file:///c:\\Users\\dev\\app"),
+        Some(std::path::PathBuf::from("c:\\Users\\dev\\app"))
+    );
+    assert_eq!(
+        CursorConnector::parse_workspace_uri("file:///C:"),
+        Some(std::path::PathBuf::from("C:"))
+    );
+    assert_eq!(
+        CursorConnector::parse_workspace_uri("file://C:/Users/dev/app"),
+        Some(std::path::PathBuf::from("C:/Users/dev/app"))
+    );
+    // Non-root drive-like segment must keep its leading slash.
+    assert_eq!(
+        CursorConnector::parse_workspace_uri("file:///C:foo"),
+        Some(std::path::PathBuf::from("/C:foo"))
+    );
+    // Standard POSIX paths and authority stripping remain untouched.
+    assert_eq!(
+        CursorConnector::parse_workspace_uri("file://localhost/home/dev/app"),
+        Some(std::path::PathBuf::from("/home/dev/app"))
+    );
+    assert_eq!(
+        CursorConnector::parse_workspace_uri("file:///home/dev/app"),
+        Some(std::path::PathBuf::from("/home/dev/app"))
+    );
+}
+

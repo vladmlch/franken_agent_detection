@@ -58,35 +58,43 @@ pub struct ExtractedTokenUsage {
 impl ExtractedTokenUsage {
     /// Compute total canonical tokens. Under D4 v2 input is uncached and
     /// output already includes thinking, so the four additive components are
-    /// input, output, cache reads, and cache writes; thinking is never added
-    /// a second time.
+    /// input, inclusive output (falling back to `thinking_tokens` when
+    /// `output_tokens` is absent), cache reads, and cache writes; thinking is
+    /// never added a second time. Suppressed records are excluded (`None`),
+    /// and negative component counts are clamped to `0`.
     #[must_use]
     pub fn total_tokens(&self) -> Option<i64> {
+        if self.data_source == TokenDataSource::Suppressed {
+            return None;
+        }
+        let output = inclusive_output_tokens(self.output_tokens, self.thinking_tokens);
         let mut total: i64 = 0;
         let mut has_any = false;
         for v in [
             self.input_tokens,
-            self.output_tokens,
+            output,
             self.cache_read_tokens,
             self.cache_creation_tokens,
         ]
         .into_iter()
         .flatten()
         {
-            total = total.saturating_add(v);
+            total = total.saturating_add(v.max(0));
             has_any = true;
         }
         if has_any { Some(total) } else { None }
     }
 
     /// Whether this extraction has any meaningful token data.
+    /// Suppressed records are always excluded (`false`).
     #[must_use]
     pub const fn has_token_data(&self) -> bool {
-        self.input_tokens.is_some()
-            || self.output_tokens.is_some()
-            || self.cache_read_tokens.is_some()
-            || self.cache_creation_tokens.is_some()
-            || self.thinking_tokens.is_some()
+        !matches!(self.data_source, TokenDataSource::Suppressed)
+            && (self.input_tokens.is_some()
+                || self.output_tokens.is_some()
+                || self.cache_read_tokens.is_some()
+                || self.cache_creation_tokens.is_some()
+                || self.thinking_tokens.is_some())
     }
 }
 
@@ -1723,5 +1731,103 @@ mod tests {
             extract_web_search_requests(&serde_json::json!({"cass": {"web_search_requests": -1}})),
             None
         );
+    }
+
+    #[test]
+    fn suppressed_usage_excludes_totals_and_reports_no_token_data() {
+        let suppressed = ExtractedTokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(50),
+            cache_read_tokens: Some(25),
+            cache_creation_tokens: Some(10),
+            thinking_tokens: Some(30),
+            data_source: TokenDataSource::Suppressed,
+            ..Default::default()
+        };
+        assert!(!suppressed.has_token_data());
+        assert_eq!(suppressed.total_tokens(), None);
+
+        let suppressed_thinking_only = ExtractedTokenUsage {
+            thinking_tokens: Some(42),
+            data_source: TokenDataSource::Suppressed,
+            ..Default::default()
+        };
+        assert!(!suppressed_thinking_only.has_token_data());
+        assert_eq!(suppressed_thinking_only.total_tokens(), None);
+    }
+
+    #[test]
+    fn total_tokens_uses_inclusive_output_including_thinking_only() {
+        let thinking_only = ExtractedTokenUsage {
+            thinking_tokens: Some(42),
+            data_source: TokenDataSource::Api,
+            ..Default::default()
+        };
+        assert!(thinking_only.has_token_data());
+        assert_eq!(thinking_only.total_tokens(), Some(42));
+
+        let input_plus_thinking = ExtractedTokenUsage {
+            input_tokens: Some(100),
+            thinking_tokens: Some(42),
+            cache_read_tokens: Some(10),
+            data_source: TokenDataSource::Api,
+            ..Default::default()
+        };
+        assert_eq!(input_plus_thinking.total_tokens(), Some(152));
+
+        // When both output and thinking are present, take max without double-counting.
+        let output_gt_thinking = ExtractedTokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(80),
+            thinking_tokens: Some(30),
+            data_source: TokenDataSource::Api,
+            ..Default::default()
+        };
+        assert_eq!(output_gt_thinking.total_tokens(), Some(180));
+
+        let thinking_gt_output = ExtractedTokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(20),
+            thinking_tokens: Some(50),
+            data_source: TokenDataSource::Api,
+            ..Default::default()
+        };
+        assert_eq!(thinking_gt_output.total_tokens(), Some(150));
+
+        let empty = ExtractedTokenUsage::default();
+        assert!(!empty.has_token_data());
+        assert_eq!(empty.total_tokens(), None);
+    }
+
+    #[test]
+    fn total_tokens_clamps_negative_components_to_zero() {
+        let mixed_negatives = ExtractedTokenUsage {
+            input_tokens: Some(-50),
+            output_tokens: Some(100),
+            cache_read_tokens: Some(-20),
+            cache_creation_tokens: Some(10),
+            data_source: TokenDataSource::Api,
+            ..Default::default()
+        };
+        assert_eq!(mixed_negatives.total_tokens(), Some(110));
+
+        let all_negative = ExtractedTokenUsage {
+            input_tokens: Some(-5),
+            output_tokens: Some(-10),
+            cache_read_tokens: Some(-3),
+            cache_creation_tokens: Some(-1),
+            thinking_tokens: Some(-2),
+            data_source: TokenDataSource::Api,
+            ..Default::default()
+        };
+        assert_eq!(all_negative.total_tokens(), Some(0));
+
+        let neg_output_pos_thinking = ExtractedTokenUsage {
+            output_tokens: Some(-10),
+            thinking_tokens: Some(7),
+            data_source: TokenDataSource::Api,
+            ..Default::default()
+        };
+        assert_eq!(neg_output_pos_thinking.total_tokens(), Some(7));
     }
 }

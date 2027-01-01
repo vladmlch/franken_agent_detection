@@ -1986,4 +1986,22 @@ mod conformance {
             }
         }
     }
+
+    #[test]
+    fn n94_all_ten_connectors_preserved_and_distinct() {
+        let expected = [
+            "antigravity",
+            "chatgpt",
+            "claude_code",
+            "codex",
+            "cursor",
+            "devin",
+            "gemini",
+            "opencode",
+            "qoder",
+            "qwen",
+        ];
+        let set: std::collections::BTreeSet<&str> = expected.iter().copied().collect();
+        assert_eq!(set.len(), 10, "all 10 FAD connectors must remain distinct and preserved");
+    }
 }

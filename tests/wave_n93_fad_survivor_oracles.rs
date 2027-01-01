@@ -16,20 +16,17 @@ use franken_agent_detection::connectors::{
     gemini::GeminiConnector,
     qwen::QwenConnector,
 };
-use franken_agent_detection::discovery::{
-    AgentDetectOptions, detect_installed_agents, franken_detection_for_connector,
-    is_gemini_session_file,
-};
-use franken_agent_detection::scan::{
-    DiscoveredSourceFile, DiscoveredSourceRole, Origin, PathMapping, ScanContext, ScanRoot,
-    agent_name_matches_filter,
-};
-use franken_agent_detection::scan_core::source_read::{
-    FileSnapshot, open_regular_file_no_follow, read_regular_file_bounded,
-    verify_snapshot_unchanged,
+use franken_agent_detection::{
+    AgentDetectOptions, AgentDetectRootOverride, DiscoveredSourceFile, DiscoveredSourceRole,
+    Origin, PathMapping, ScanContext, ScanRoot, detect_installed_agents,
+    franken_detection_for_connector, is_gemini_session_file,
 };
 use franken_agent_detection::types::{
-    MessageRole, NormalizedConversation, NormalizedMessage, Platform,
+    NormalizedConversation, NormalizedMessage, agent_name_matches_filter,
+};
+use franken_agent_scan_core::source_read::{
+    FileSnapshot, open_regular_file_no_follow, read_regular_file_bounded,
+    verify_snapshot_unchanged,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -247,7 +244,7 @@ fn n93_discovery_connector_slug_normalization_and_override_detection() {
     let opts = AgentDetectOptions {
         only_connectors: Some(vec!["claude_code".into()]),
         include_undetected: true,
-        root_overrides: vec![franken_agent_detection::discovery::AgentDetectRootOverride {
+        root_overrides: vec![AgentDetectRootOverride {
             slug: "claude".into(),
             root: custom_root.clone(),
         }],
@@ -275,7 +272,7 @@ fn n93_discovery_connector_slug_normalization_and_override_detection() {
 fn n93_qwen_ended_at_tracks_maximum_timestamp_not_minimum() {
     // Kills N92-BH-FAD-069 (`end.max(timestamp)` -> `end.min(timestamp)`).
     let tmp = TempDir::new().expect("tempdir");
-    let chats = tmp.path().join("projects").join("proj-a").join("chats");
+    let chats = tmp.path().join("tmp").join("proj-a").join("chats");
     fs::create_dir_all(&chats).expect("mkdir chats");
 
     let t1 = 1_700_000_001_000_i64;
@@ -404,7 +401,7 @@ fn n93_weak_hardened_normalized_conversation_round_trip_preserves_every_field() 
         metadata: json!({"source": "synthetic", "count": 2}),
         messages: vec![NormalizedMessage {
             idx: 0,
-            role: MessageRole::User,
+            role: "user".into(),
             author: Some("user".into()),
             created_at: Some(1_700_000_000_000),
             content: "hello".into(),

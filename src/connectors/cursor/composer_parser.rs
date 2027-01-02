@@ -159,13 +159,17 @@ impl CursorConnector {
                 }
             }
 
-            // On Windows, file:///C:/... becomes /C:/...
-            // We need to strip the leading slash if it looks like a drive letter
-            if cfg!(windows) && path_str.starts_with('/') && path_str.len() > 2 {
-                let chars: Vec<char> = path_str.chars().collect();
-                if chars[2] == ':' && chars[1].is_ascii_alphabetic() {
-                    path_str = &path_str[1..];
-                }
+            // Normalize Windows/WSL drive-letter prefixes (e.g. `file:///C:/...` -> `C:/...`)
+            // portably across all host OSes using safe byte inspection (never `Vec<char>` indexing,
+            // which panics on multi-byte UTF-8 paths like `file:///é` where byte len 3 > char len 2).
+            let b = path_str.as_bytes();
+            if b.len() >= 3
+                && b[0] == b'/'
+                && b[1].is_ascii_alphabetic()
+                && b[2] == b':'
+                && (b.len() == 3 || b[3] == b'/' || b[3] == b'\\')
+            {
+                path_str = &path_str[1..];
             }
 
             return Some(PathBuf::from(path_str));
@@ -240,16 +244,28 @@ impl CursorConnector {
         // TEXT and UTF-8-decodable BLOB carry composer JSON, while a cell FAD
         // cannot interpret marks the store uncertain for false rather than
         // aborting the range (round-8/9 N6).
-        match conn.query_map_collect(
-            CURSOR_DISK_KV_RANGE_SQL,
-            params![composer_prefix, composer_limit.as_str()],
-            |row| {
-                tick();
-                let key: String = row.get_typed(0)?;
-                Ok((key, Self::composer_data_cell(row, 1)))
-            },
-        ) {
-            Ok(rows) => {
+        // WP-SE-FAD-02: probe table existence explicitly so only genuinely missing
+        // tables return empty; real SQLite BUSY/CORRUPT/IOERR/schema errors fail closed.
+        match Self::sqlite_table_exists_result(&conn, "cursorDiskKV") {
+            Ok(false) => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "cursor: failed to probe cursorDiskKV table existence in {}",
+                        db_path.display()
+                    )
+                });
+            }
+            Ok(true) => match conn.query_map_collect(
+                CURSOR_DISK_KV_RANGE_SQL,
+                params![composer_prefix, composer_limit.as_str()],
+                |row| {
+                    tick();
+                    let key: String = row.get_typed(0)?;
+                    Ok((key, Self::composer_data_cell(row, 1)))
+                },
+            ) {
+                Ok(rows) => {
                 // The header records are read inside the evidence build,
                 // strictly after the composerData capture above.
                 let local_evidence = Self::composer_subagent_evidence(&rows, &conn, db_path, tick);
@@ -307,34 +323,53 @@ impl CursorConnector {
                     }
                 }
             }
-            Err(e) => {
-                tracing::warn!(db = %db_path.display(), error = %e, "cursor: composerData query failed; conversations from this store may be missing");
-            }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "cursor: composerData query failed in {}",
+                            db_path.display()
+                        )
+                    });
+                }
+            },
         }
 
         // Also try ItemTable for legacy aichat data
-        match conn.query_map_collect(
-            "SELECT key, value FROM ItemTable WHERE (key LIKE '%aichat%chatdata%' OR key LIKE '%composer%') AND value IS NOT NULL",
-            params![],
-            |row| {
-                tick();
-                let key: String = row.get_typed(0)?;
-                let value: String = row.get_typed(1)?;
-                Ok((key, value))
-            },
-        ) {
-            Ok(rows) => {
-                for (key, value) in rows {
-                    if let Some(conv) =
-                        Self::parse_aichat_data(&key, &value, db_path, since_ts, &mut seen_ids)
-                    {
-                        convs.push(conv);
+        match Self::sqlite_table_exists_result(&conn, "ItemTable") {
+            Ok(false) => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "cursor: failed to probe ItemTable table existence in {}",
+                        db_path.display()
+                    )
+                });
+            }
+            Ok(true) => match conn.query_map_collect(
+                "SELECT key, value FROM ItemTable WHERE (key LIKE '%aichat%chatdata%' OR key LIKE '%composer%') AND value IS NOT NULL",
+                params![],
+                |row| {
+                    tick();
+                    let key: String = row.get_typed(0)?;
+                    let value: String = row.get_typed(1)?;
+                    Ok((key, value))
+                },
+            ) {
+                Ok(rows) => {
+                    for (key, value) in rows {
+                        if let Some(conv) =
+                            Self::parse_aichat_data(&key, &value, db_path, since_ts, &mut seen_ids)
+                        {
+                            convs.push(conv);
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                tracing::warn!(db = %db_path.display(), error = %e, "cursor: ItemTable query failed; legacy conversations from this store may be missing");
-            }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("cursor: ItemTable query failed in {}", db_path.display())
+                    });
+                }
+            },
         }
 
         Ok(convs)

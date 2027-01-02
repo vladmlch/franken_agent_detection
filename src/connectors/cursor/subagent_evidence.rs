@@ -332,14 +332,20 @@ impl CursorConnector {
         out
     }
 
-    fn sqlite_table_exists(conn: &Connection, table_name: &str) -> Result<bool, ()> {
+    pub(super) fn sqlite_table_exists_result(
+        conn: &Connection,
+        table_name: &str,
+    ) -> Result<bool, SqliteError> {
         conn.query_map_collect(
             "SELECT name FROM sqlite_master WHERE type='table' AND name = ?",
             params![table_name],
             |row| row.get_typed::<String>(0),
         )
         .map(|rows| !rows.is_empty())
-        .map_err(|_| ())
+    }
+
+    fn sqlite_table_exists(conn: &Connection, table_name: &str) -> Result<bool, ()> {
+        Self::sqlite_table_exists_result(conn, table_name).map_err(|_| ())
     }
 
     /// Interpret one `cursorDiskKV` value cell at column `idx` in place: TEXT

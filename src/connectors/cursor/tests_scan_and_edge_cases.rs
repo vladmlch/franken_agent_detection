@@ -1233,3 +1233,52 @@ fn same_profile_composer_id_dedupes_across_remote_mirror_store_roots() {
     );
     assert_eq!(convs[0].external_id.as_deref(), Some(sid));
 }
+
+#[test]
+fn wp_se_fad_02_corrupted_sqlite_returns_err() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("corrupted.vscdb");
+    fs::write(&db_path, "not a sqlite database at all").unwrap();
+
+    let result = CursorConnector::extract_from_db(&db_path, None, &|| {});
+    assert!(
+        result.is_err(),
+        "corrupted SQLite DB must propagate Err fail-closed instead of Ok(empty)"
+    );
+}
+
+#[test]
+fn wp_se_fad_02_existing_cursor_disk_kv_query_error_returns_err() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("bad_cursor_disk_kv.vscdb");
+
+    // Table exists, but required (key, value) columns are missing so the query fails.
+    let conn = Connection::open(db_path.to_string_lossy().as_ref()).unwrap();
+    conn.execute("CREATE TABLE cursorDiskKV (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    drop(conn);
+
+    let result = CursorConnector::extract_from_db(&db_path, None, &|| {});
+    assert!(
+        result.is_err(),
+        "SQLite query failure on existing cursorDiskKV must propagate Err fail-closed"
+    );
+}
+
+#[test]
+fn wp_se_fad_02_existing_item_table_query_error_returns_err() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("bad_item_table.vscdb");
+
+    // Table exists, but required (key, value) columns are missing so the query fails.
+    let conn = Connection::open(db_path.to_string_lossy().as_ref()).unwrap();
+    conn.execute("CREATE TABLE ItemTable (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    drop(conn);
+
+    let result = CursorConnector::extract_from_db(&db_path, None, &|| {});
+    assert!(
+        result.is_err(),
+        "SQLite query failure on existing ItemTable must propagate Err fail-closed"
+    );
+}

@@ -615,17 +615,22 @@ fn extract_gemini_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
         (Some(left), Some(right)) => left.checked_add(right),
         (left, right) => left.or(right),
     };
-    extracted.input_tokens = add(uncached, read("tool"));
+    let tool = read("tool");
+    let raw_output = read("output");
     let thinking = read("thoughts");
-    extracted.output_tokens = add(read("output"), thinking);
+    extracted.input_tokens = add(uncached, tool);
+    extracted.output_tokens = add(raw_output, thinking);
     extracted.cache_read_tokens = cached;
+    let input_overflow = uncached.is_some() && tool.is_some() && extracted.input_tokens.is_none();
+    let output_overflow =
+        raw_output.is_some() && thinking.is_some() && extracted.output_tokens.is_none();
     // Thinking is an informational subset of a valid inclusive output count.
     // If both components were reported but their sum overflowed, do not let
     // total_tokens() mistake that invalid output for genuine thinking-only
     // usage. A missing output component still accepts recorded thoughts via
     // add(None, thinking). Raw provider counts remain in the original extra.
     extracted.thinking_tokens = thinking.filter(|_| extracted.output_tokens.is_some());
-    if extracted.has_token_data() {
+    if input_overflow || output_overflow || extracted.has_token_data() {
         extracted.data_source = TokenDataSource::Api;
     }
     // `total` alone cannot identify input/output categories. Preserve it in
@@ -852,7 +857,9 @@ fn extract_opencode_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
                 (None, Some(reasoning)) => Some(reasoning),
                 (output, None) => output,
             };
-            extracted.thinking_tokens = reasoning;
+            // Do not turn an overflowed explicit output into a reasoning-only
+            // count; genuine reasoning-only usage already populated output.
+            extracted.thinking_tokens = reasoning.filter(|_| extracted.output_tokens.is_some());
             extracted.cache_read_tokens = cache_read;
             extracted.cache_creation_tokens = cache_write;
             extracted.data_source = TokenDataSource::Api;
@@ -1039,7 +1046,13 @@ pub fn extract_tokens_for_agent(
         return extracted;
     }
 
-    if !extracted.has_token_data() && !content.is_empty() {
+    // When explicit API usage overflowed, the extractor can know its
+    // provenance even though no additive count survived normalization. Do not
+    // silently replace that unrepresentable API usage with a content estimate.
+    if extracted.data_source == TokenDataSource::Estimated
+        && !extracted.has_token_data()
+        && !content.is_empty()
+    {
         let mut estimated = estimate_tokens_from_content(content, role);
         estimated.model_name = extracted.model_name;
         estimated.provider = extracted.provider;
@@ -1388,6 +1401,37 @@ mod tests {
         assert_eq!(zero_usage.model_name.as_deref(), Some("gpt-5"));
         assert_eq!(zero_usage.provider.as_deref(), Some("openai"));
         assert!(zero_usage.output_tokens.unwrap() > 0);
+    }
+
+    #[test]
+    fn extract_opencode_distinguishes_overflow_and_reasoning_only() {
+        let extract = |tokens: Value| {
+            extract_tokens_for_agent(
+                "opencode",
+                &serde_json::json!({"tokens": tokens}),
+                "Do not replace reported usage with estimated content",
+                "assistant",
+            )
+        };
+        let partial = extract(serde_json::json!({
+            "input": 7, "output": i64::MAX, "reasoning": 1
+        }));
+        assert_eq!(partial.input_tokens, Some(7));
+        assert_eq!(partial.output_tokens, None);
+        assert_eq!(partial.thinking_tokens, None);
+        assert_eq!(partial.total_tokens(), Some(7));
+        assert_eq!(partial.data_source, TokenDataSource::Api);
+
+        let overflow_only = extract(serde_json::json!({"output": i64::MAX, "reasoning": 1}));
+        assert_eq!(overflow_only.total_tokens(), None);
+        assert!(!overflow_only.has_token_data());
+        assert_eq!(overflow_only.data_source, TokenDataSource::Api);
+
+        let thinking_only = extract(serde_json::json!({"reasoning": 1}));
+        assert_eq!(thinking_only.output_tokens, Some(1));
+        assert_eq!(thinking_only.thinking_tokens, Some(1));
+        assert_eq!(thinking_only.total_tokens(), Some(1));
+        assert_eq!(thinking_only.data_source, TokenDataSource::Api);
     }
 
     #[test]

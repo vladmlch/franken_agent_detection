@@ -142,6 +142,15 @@ fn invalid_cache_splits_and_overflow_do_not_invent_api_counts() {
     assert_eq!(output_overflow.total_tokens(), Some(7));
     assert_eq!(output_overflow.data_source, TokenDataSource::Api);
 
+    let overflow_only = extract(json!({"output": i64::MAX, "thoughts": 1}));
+    assert_eq!(overflow_only.total_tokens(), None);
+    assert!(!overflow_only.has_token_data());
+    assert_eq!(overflow_only.data_source, TokenDataSource::Api);
+    let input_overflow_only = extract(json!({"input": i64::MAX, "tool": 1}));
+    assert_eq!(input_overflow_only.total_tokens(), None);
+    assert!(!input_overflow_only.has_token_data());
+    assert_eq!(input_overflow_only.data_source, TokenDataSource::Api);
+
     let thoughts_only = extract(json!({"input": 7, "thoughts": 1}));
     assert_eq!(thoughts_only.input_tokens, Some(7));
     assert_eq!(thoughts_only.output_tokens, Some(1));

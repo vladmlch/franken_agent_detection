@@ -287,21 +287,31 @@ fn n93_discovery_connector_slug_normalization_and_override_detection() {
 fn n93_qwen_ended_at_tracks_maximum_timestamp_not_minimum() {
     // Kills N92-BH-FAD-069 (`end.max(timestamp)` -> `end.min(timestamp)`).
     let tmp = TempDir::new().expect("tempdir");
-    let chats = tmp.path().join("tmp").join("proj-a").join("chats");
+    let session_id = "47c09e1e-9b87-401c-bdeb-6c357ab925f9";
+    let chats = tmp.path().join(".qwen/projects/proj-a/chats");
     fs::create_dir_all(&chats).expect("mkdir chats");
 
     let t1 = 1_700_000_001_000_i64;
     let t2 = 1_700_000_050_000_i64;
     let t3 = 1_700_000_010_000_i64;
-    let session = json!({
-        "sessionId": "qwen-max-ts",
-        "messages": [
-            {"id": "m1", "type": "user", "timestamp": t1, "content": "first"},
-            {"id": "m2", "type": "gemini", "timestamp": t2, "content": "latest"},
-            {"id": "m3", "type": "user", "timestamp": t3, "content": "out-of-order middle"}
-        ]
-    });
-    fs::write(chats.join("session-max.json"), session.to_string()).expect("write qwen json");
+    let record = |id, parent, kind, role, timestamp, text| {
+        json!({
+            "uuid": id, "parentUuid": parent, "sessionId": session_id,
+            "timestamp": timestamp, "type": kind, "cwd": "/fixture/proj-a",
+            "message": {"role": role, "parts": [{"text": text}]},
+        })
+    };
+    let records = [
+        record("m1", None, "user", "user", t1, "first"),
+        record("m2", Some("m1"), "assistant", "model", t2, "latest"),
+        record("m3", Some("m2"), "user", "user", t3, "out-of-order middle"),
+    ];
+    let mut source = fs::File::create(chats.join(format!("{session_id}.jsonl")))
+        .expect("create native Qwen history");
+    for message in records {
+        writeln!(source, "{message}").expect("write native Qwen record");
+    }
+    drop(source);
 
     let connector = QwenConnector::new();
     let ctx = ScanContext::with_roots(
@@ -313,6 +323,7 @@ fn n93_qwen_ended_at_tracks_maximum_timestamp_not_minimum() {
     let convs = connector.scan(&ctx).expect("qwen scan");
     assert_eq!(convs.len(), 1, "expected 1 qwen conversation");
     let conv = &convs[0];
+    assert_eq!(conv.messages.len(), 3, "the native chain must be replayed");
     assert_eq!(conv.started_at, Some(t1));
     assert_eq!(
         conv.ended_at,

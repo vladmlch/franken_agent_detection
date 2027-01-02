@@ -824,3 +824,95 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod wave_n96_scan_root_oracles {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn workspace_rewrite_uses_most_specific_normal_descendant_root() {
+        let ctx = ScanContext::with_roots(
+            PathBuf::from("/n96-state"),
+            vec![
+                ScanRoot::local(PathBuf::from("/n96-sessions"))
+                    .with_rewrite("/agent/workspace", "/synced/common"),
+                ScanRoot::local(PathBuf::from("/n96-sessions/nested"))
+                    .with_rewrite("/agent/workspace", "/synced/specific"),
+            ],
+            None,
+        );
+        let make = |source: &str| NormalizedConversation {
+            agent_slug: "codex".to_owned(),
+            external_id: Some("fixture".to_owned()),
+            title: None,
+            workspace: Some(PathBuf::from("/agent/workspace/project")),
+            source_path: PathBuf::from(source),
+            started_at: None,
+            ended_at: None,
+            metadata: serde_json::Value::Null,
+            messages: Vec::new(),
+        };
+        let mut nested = make("/n96-sessions/nested/session.jsonl");
+        let nested_path = nested.source_path.clone();
+        ctx.apply_workspace_rewrite_for_path(&nested_path, &mut nested);
+        assert_eq!(
+            nested.workspace,
+            Some(PathBuf::from("/synced/specific/project")),
+            "N96_045 a contained file must take the most specific root"
+        );
+        let mut unrelated = make("/n96-other/session.jsonl");
+        let unrelated_path = unrelated.source_path.clone();
+        ctx.apply_workspace_rewrite_for_path(&unrelated_path, &mut unrelated);
+        assert_eq!(
+            unrelated.workspace,
+            Some(PathBuf::from("/agent/workspace/project")),
+            "N96_045 no containing root means no rewrite"
+        );
+    }
+
+    #[test]
+    fn detects_ordinary_source_size_or_mtime_change_independently() {
+        let temp = tempfile::tempdir().expect("temporary ordinary files");
+        let first = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let later = first + Duration::from_secs(10);
+        let root = ScanRoot::local(temp.path().to_path_buf());
+        let ordinary = |name| {
+            let path = temp.path().join(name);
+            std::fs::write(&path, "alpha").expect("fixture bytes");
+            std::fs::File::open(&path)
+                .expect("open fixture")
+                .set_modified(first)
+                .expect("fixture stamp");
+            DiscoveredSourceFile::new(
+                "codex",
+                &root,
+                path,
+                DiscoveredSourceRole::PrimarySessionLog,
+                true,
+            )
+            .with_fs_metadata()
+        };
+        let sized = ordinary("ordinary-length.jsonl");
+        assert!(!sized.fs_metadata_changed(), "N96_048 unchanged control");
+        std::fs::write(&sized.source_path, "alpha extended").expect("ordinary write");
+        std::fs::File::open(&sized.source_path)
+            .expect("open modified length fixture")
+            .set_modified(first)
+            .expect("hold timestamp constant");
+        assert!(
+            sized.fs_metadata_changed(),
+            "N96_048 changed length is sufficient with unchanged timestamp"
+        );
+        let timed = ordinary("ordinary-timestamp.jsonl");
+        assert!(!timed.fs_metadata_changed(), "N96_048 unchanged control");
+        std::fs::File::open(&timed.source_path)
+            .expect("open modified timestamp fixture")
+            .set_modified(later)
+            .expect("change timestamp only");
+        assert!(
+            timed.fs_metadata_changed(),
+            "N96_048 changed timestamp is sufficient with unchanged length"
+        );
+    }
+}

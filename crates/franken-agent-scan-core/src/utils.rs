@@ -1511,3 +1511,26 @@ mod n93_a10_005_tests {
         assert_eq!(normalize_epoch_f64(exact_upper), None);
     }
 }
+
+#[cfg(test)]
+mod n96_epoch_threshold {
+    use super::parse_timestamp;
+    use serde_json::json;
+
+    #[test]
+    fn floating_timestamp_keeps_exact_millisecond_cutoff() {
+        assert_eq!(
+            parse_timestamp(&json!(100_000_000_000_000.0)),
+            Some(100_000_000_000_000),
+            "N96-FAD-042 exact cutoff remains milliseconds"
+        );
+        assert_eq!(
+            parse_timestamp(&json!(100_000_000_000_001.0)),
+            Some(100_000_000_000)
+        );
+        assert_eq!(
+            parse_timestamp(&json!("100000000000000.0")),
+            Some(100_000_000_000_000)
+        );
+    }
+}

@@ -935,3 +935,73 @@ mod n93_a04_003_tests {
         assert_eq!(merged_text("alpha", "beta"), "alpha\nbeta");
     }
 }
+
+#[cfg(test)]
+mod n96_completed_item_identity {
+    use super::*;
+    use serde_json::json;
+
+    fn message(role: &str, origin: &str, item: &str, call: &str) -> NormalizedMessage {
+        NormalizedMessage {
+            idx: 0,
+            role: role.to_owned(),
+            author: None,
+            created_at: None,
+            content: item.to_owned(),
+            extra: json!({"cass": {
+                "record_type": origin,
+                "thread_id": "test-thread",
+                "turn_id": "test-turn",
+                "item_id": item,
+                "call_id": call
+            }}),
+            invocations: Vec::new(),
+            snippets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn raw_and_projected_tool_id_namespaces_stay_distinct() {
+        let raw = message("tool", "response_item", "same-item", "raw-call");
+        let projected = message("tool", "item_completed", "same-item", "projected-call");
+        let raw_keys = keys(&raw);
+        assert!(
+            raw_keys
+                .iter()
+                .any(|key| key.id_kind == "item_id" && key.id == "same-item"),
+            "N96-FAD-012 raw item identity must be retained"
+        );
+        let projected_keys = keys(&projected);
+        assert!(
+            !projected_keys.iter().any(|key| key.id_kind == "item_id"),
+            "N96-FAD-012 projected command IDs are call IDs, not item IDs"
+        );
+        let mut distinct = vec![raw.clone(), projected];
+        coalesce(&mut distinct);
+        assert_eq!(distinct.len(), 2);
+
+        let matching = message("tool", "item_completed", "same-item", "raw-call");
+        let mut paired = vec![raw, matching];
+        coalesce(&mut paired);
+        assert_eq!(paired.len(), 1);
+    }
+
+    #[test]
+    fn incidental_call_id_is_not_a_text_message_identity() {
+        let original = message("assistant", "response_item", "text-one", "incidental");
+        let distinct = message("assistant", "item_completed", "text-two", "incidental");
+        let mut text = vec![original, distinct];
+        coalesce(&mut text);
+        assert_eq!(
+            text.len(),
+            2,
+            "N96-FAD-014 non-invocation text must not be coalesced by incidental call IDs"
+        );
+
+        let raw_tool = message("tool", "response_item", "raw-result", "actual-call");
+        let projected_tool = message("tool", "item_completed", "projected-result", "actual-call");
+        let mut pair = vec![raw_tool, projected_tool];
+        coalesce(&mut pair);
+        assert_eq!(pair.len(), 1);
+    }
+}

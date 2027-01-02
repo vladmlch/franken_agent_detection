@@ -1869,3 +1869,48 @@ fn n8_open_snapshot_copy_enforces_exact_budget_and_free_space_bounds() {
         "unexpected err: {err}"
     );
 }
+
+#[test]
+fn n96_empty_page_fallback_accepts_real_65536_byte_sqlite_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("empty.db");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA page_size=65536; PRAGMA user_version=1;")
+            .unwrap();
+    }
+    let bytes = std::fs::read(&db).unwrap();
+    assert_eq!(bytes.len(), 65_536);
+    assert_eq!(&bytes[16..18], &[0, 1]);
+    // Match the narrow fallback validator; public API's ordinary open can first
+    // prove an empty schema, so it is not an oracle for this acceptance branch.
+    assert!(
+        provably_empty_page1_without_wal(&db),
+        "N96-FAD-088 fallback empty 64KiB page"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn n96_wal_header_recognizes_native_65536_byte_page_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("real.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "PRAGMA page_size=65536; PRAGMA journal_mode=WAL;
+         CREATE TABLE t(x INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);",
+    )
+    .unwrap();
+    let wal = sidecar_path(&db, "-wal");
+    let header = read_valid_wal_header(&wal).unwrap();
+    assert!(
+        matches!(
+            header,
+            Some(WalHeaderInfo::Present {
+                page_size: 65_536,
+                ..
+            })
+        ),
+        "N96-FAD-063 actual WAL 64KiB page",
+    );
+}

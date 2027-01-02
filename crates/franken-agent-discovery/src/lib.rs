@@ -1393,3 +1393,58 @@ mod wave_n93_internal_oracles {
         assert!(franken_detection_for_connector("nonexistent-agent-xyz").is_none());
     }
 }
+
+#[cfg(all(test, unix))]
+mod wave_n96_cursor_root_oracle {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn cursor_override_retains_independent_composer_roots_once() {
+        const CHILD: &str = "FAD_N96_CURSOR_ROOT_FIXTURE";
+        if let Some(home) = std::env::var_os(CHILD) {
+            let home = PathBuf::from(home);
+            let configured = home.join(".config/Cursor/User");
+            let roots = env_override_roots("cursor").expect("configured fixture");
+            assert_eq!(
+                roots.iter().filter(|path| **path == configured).count(),
+                1,
+                "N96_044 configured Composer root must not be duplicated"
+            );
+            assert!(
+                !roots.contains(&home.join(".cursor")),
+                "N96_044 explicit Agent root must replace the default Agent home"
+            );
+            assert!(
+                roots.contains(&home.join(".config/Cursor")),
+                "N96_044 independent Composer configuration must remain"
+            );
+            return;
+        }
+
+        let temp = tempfile::tempdir().expect("isolated synthetic home");
+        let home = temp.path();
+        let cursor = home.join(".config/Cursor/User");
+        for path in [
+            cursor.join("workspaceStorage"),
+            cursor.join("globalStorage"),
+            home.join(".cursor/projects"),
+        ] {
+            std::fs::create_dir_all(path).expect("fixture directory");
+        }
+        let status = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "wave_n96_cursor_root_oracle::cursor_override_retains_independent_composer_roots_once",
+                "--exact",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD, home)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("CASS_CURSOR_PROJECTS_ROOT", &cursor)
+            .status()
+            .expect("fixture child");
+        assert!(status.success(), "N96_044 Cursor configured-root contract");
+    }
+}

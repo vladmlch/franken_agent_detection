@@ -312,3 +312,26 @@ mod tests {
         assert_eq!(key1, key2);
     }
 }
+
+#[cfg(test)]
+mod n96_empty_workspace_cache {
+    use super::WorkspaceCache;
+    use std::path::PathBuf;
+
+    #[test]
+    fn workspace_constructor_accepts_an_empty_collection() {
+        let cache = std::panic::catch_unwind(|| WorkspaceCache::new(Vec::<PathBuf>::new()));
+        assert!(
+            cache.is_ok(),
+            "N96-FAD-043 empty input must produce a valid workspace cache"
+        );
+        let cache = cache.unwrap();
+        assert!(cache.is_empty());
+        assert!(!cache.contains(&PathBuf::from("unknown")));
+
+        let known = [PathBuf::from("project-one"), PathBuf::from("project-two")];
+        let cache = WorkspaceCache::new(known.clone());
+        assert_eq!(cache.len(), 2);
+        assert!(known.iter().all(|path| cache.contains(path)));
+    }
+}

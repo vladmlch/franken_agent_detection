@@ -214,7 +214,14 @@ static SNAPSHOT_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 // use this per-thread ledger instead of scanning the shared system temp dir,
 // where concurrent connector tests may legitimately hold their own copies.
 #[cfg(test)]
+type SnapshotCopyObserver = Box<dyn FnMut()>;
+
+#[cfg(test)]
 thread_local! {
+    // Hermetic unit tests can put a normal committed fixture write at this
+    // exact boundary. No scheduling assumptions or hook in production.
+    static TEST_SNAPSHOT_AFTER_COPY: std::cell::RefCell<Option<SnapshotCopyObserver>> =
+        const { std::cell::RefCell::new(None) };
     static TEST_CREATED_SNAPSHOT_DIRS: std::cell::RefCell<Vec<PathBuf>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -561,6 +568,12 @@ fn open_snapshot_copy(db_path: &Path, budget: &SnapshotBudget) -> Result<Connect
             std::fs::copy(&journal_path, &copy_journal)?;
             clear_copy_readonly(&copy_journal)?;
         }
+        #[cfg(test)]
+        TEST_SNAPSHOT_AFTER_COPY.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
         let stable = stable_stamp(&container_path)?.is_some_and(|after| after == before_db)
             && sidecar_stable_stamp(&wal_path)? == before_wal
             && sidecar_stable_stamp(&journal_path)? == before_journal;

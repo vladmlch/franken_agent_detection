@@ -1914,3 +1914,155 @@ fn n96_wal_header_recognizes_native_65536_byte_page_size() {
         "N96-FAD-063 actual WAL 64KiB page",
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn n97_fad_069_generated_shm_recognizes_native_64k_page_sentinel() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("real.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "PRAGMA page_size=65536; PRAGMA journal_mode=WAL;
+         CREATE TABLE t(x INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);",
+    )
+    .unwrap();
+    let shm = sidecar_path(&db, "-shm");
+    let bytes = std::fs::read(&shm).unwrap();
+    assert_eq!(u16::from_ne_bytes([bytes[14], bytes[15]]), 1);
+    let observed = read_valid_shm_header(&shm).unwrap().map(|x| x.page_size);
+    assert_eq!(
+        observed,
+        Some(65_536),
+        "N97-FAD-069 actual SHM 64KiB sentinel"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn n97_fad_053_snapshot_dir_retries_only_path_collisions() {
+    // A child test process owns its temporary-directory environment. The
+    // parent process and parallel tests keep their original TMPDIR.
+    const MODE: &str = "FAD_TEST_N97_SNAPSHOT_DIR_MODE";
+    match std::env::var(MODE).as_deref() {
+        Ok("collision") => {
+            let base = std::env::temp_dir();
+            let next = SNAPSHOT_DIR_SEQUENCE.load(Ordering::Relaxed);
+            let dir = |sequence| {
+                base.join(format!(
+                    "fad-sqlite-snapshot-{}-{sequence}",
+                    std::process::id()
+                ))
+            };
+            let occupied = dir(next);
+            std::fs::create_dir(&occupied).unwrap();
+            let keep = occupied.join("fixture-marker");
+            std::fs::write(&keep, b"preserve").unwrap();
+            let snapshot = fresh_snapshot_dir().unwrap_or_else(|error| {
+                panic!("N97-FAD-053: a path collision must retry: {error}")
+            });
+            assert_eq!(snapshot.dir, dir(next + 1));
+            drop(snapshot);
+            assert!(!dir(next + 1).exists());
+            assert_eq!(std::fs::read(&keep).unwrap(), b"preserve");
+        }
+        Ok("non-directory") => {
+            let start = SNAPSHOT_DIR_SEQUENCE.load(Ordering::Relaxed);
+            match fresh_snapshot_dir() {
+                Err(SqliteError::Io(error)) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+                }
+                _ => panic!("N97-FAD-053: a non-collision must surface its first I/O error"),
+            }
+            assert_eq!(SNAPSHOT_DIR_SEQUENCE.load(Ordering::Relaxed), start + 1);
+        }
+        _ => {
+            let temp = tempfile::tempdir().unwrap();
+            let file = temp.path().join("not-a-directory");
+            std::fs::write(&file, b"parent").unwrap();
+            for (mode, tmpdir) in [
+                ("collision", temp.path()),
+                ("non-directory", file.as_path()),
+            ] {
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "tests::n97_fad_053_snapshot_dir_retries_only_path_collisions",
+                        "--test-threads=1",
+                        "--nocapture",
+                    ])
+                    .env(MODE, mode)
+                    .env("TMPDIR", tmpdir)
+                    .output()
+                    .unwrap();
+                assert!(
+                    child.status.success()
+                        && String::from_utf8_lossy(&child.stdout).contains("1 passed; 0 failed"),
+                    "child {mode} did not pass: {} {}",
+                    String::from_utf8_lossy(&child.stdout),
+                    String::from_utf8_lossy(&child.stderr)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn n97_fad_060_snapshot_retries_one_committed_fixture_change() {
+    use std::{cell::Cell, rc::Rc};
+
+    for (writes, expected_rows) in [(1, Some(2)), (2, None)] {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("stable-fixture.sqlite");
+        let writer = rusqlite::Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch("CREATE TABLE sample(payload BLOB); INSERT INTO sample VALUES (X'01');")
+            .unwrap();
+        let copies_seen = Rc::new(Cell::new(0));
+        let copies_in_hook = Rc::clone(&copies_seen);
+        let source = db_path.clone();
+        TEST_SNAPSHOT_AFTER_COPY.with(|slot| {
+            let old = slot.replace(Some(Box::new(move || {
+                let count = copies_in_hook.get() + 1;
+                copies_in_hook.set(count);
+                if count <= writes {
+                    let before = std::fs::metadata(&source).unwrap().len();
+                    writer
+                        .execute("INSERT INTO sample VALUES (zeroblob(32768))", [])
+                        .unwrap();
+                    assert!(std::fs::metadata(&source).unwrap().len() > before);
+                }
+            })));
+            assert!(old.is_none());
+        });
+        let result = open_snapshot_copy(
+            &db_path,
+            &SnapshotBudget {
+                max_bytes: 1 << 20,
+                free_bytes: 1 << 21,
+            },
+        );
+        TEST_SNAPSHOT_AFTER_COPY.with(|slot| drop(slot.take()));
+        assert_eq!(
+            copies_seen.get(),
+            2,
+            "N97-FAD-060: one changed committed fixture triggers exactly one fresh copy"
+        );
+        match (result, expected_rows) {
+            (Ok(conn), Some(expected)) => {
+                let rows = conn
+                    .inner
+                    .query_row("SELECT COUNT(*) FROM sample", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .unwrap();
+                assert_eq!(rows, expected);
+                drop(conn);
+            }
+            (Err(SqliteError::Internal(message)), None) => {
+                assert!(message.contains("changed while copying"));
+            }
+            _ => panic!("N97-FAD-060: successive changes must fail without a stale snapshot"),
+        }
+        assert!(leaked_snapshot_dirs().is_empty());
+    }
+}

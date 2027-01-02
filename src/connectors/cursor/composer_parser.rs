@@ -847,3 +847,45 @@ impl CursorConnector {
         })
     }
 }
+
+#[cfg(test)]
+mod n97_fad_022_controls {
+    use super::*;
+    #[test]
+    fn exact_prefix_without_bubble_id_is_not_a_bubble() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.vscdb");
+        let conn = Connection::open(db.to_string_lossy().as_ref()).unwrap();
+        conn.execute("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)")
+            .unwrap();
+        for (key, value) in [
+            ("bubbleId:composer:", r#"{"type":1,"text":"not a bubble"}"#),
+            (
+                "bubbleId:composer:valid",
+                r#"{"type":1,"text":"valid message"}"#,
+            ),
+            (
+                "bubbleId:another:valid",
+                r#"{"type":1,"text":"other composer"}"#,
+            ),
+        ] {
+            conn.execute_compat(
+                "INSERT INTO cursorDiskKV(key,value) VALUES (?,?)",
+                params![key, value],
+            )
+            .unwrap();
+        }
+        let got = CursorConnector::fetch_bubble_data_for_composer(&conn, "composer");
+        assert_eq!(
+            got.get("valid")
+                .and_then(|v| v.get("text"))
+                .and_then(Value::as_str),
+            Some("valid message")
+        );
+        assert!(
+            !got.contains_key(""),
+            "N97-FAD-022: exact prefix with absent bubble id is not a bubble"
+        );
+        assert_eq!(got.len(), 1);
+    }
+}

@@ -1785,3 +1785,58 @@ fn n93_a04_002_flatten_typed_content_remaining_budget() {
     assert_eq!(flattened.len(), MAX_OUTPUT_BYTES);
     assert!(flattened.ends_with(&format!("\n{}", "b".repeat(9))));
 }
+
+#[test]
+fn n97_fad_007_mapped_parts_take_precedence_over_repeated_wrapper_text() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("parts.json");
+    let conversation = json!({
+        "id": "parts",
+        "mapping": {
+            "a": {"message": {"id":"a","author":{"role":"user"},"create_time":1.0,
+                "content":{"text":"A simple question","parts":["A simple question"]}}},
+            "b": {"message": {"id":"b","author":{"role":"assistant"},"create_time":2.0,
+                "content":{"text":"A simple answer","parts":{"type":"text","text":"A simple answer"}}}}
+        }
+    });
+    fs::write(&file, conversation.to_string()).unwrap();
+    let connector = ChatGptConnector {
+        encryption_key: None,
+    };
+    let parsed = connector
+        .parse_conversation_file(&file, None, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(parsed.messages.len(), 2);
+    let contents: Vec<_> = parsed
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect();
+    assert_eq!(
+        contents,
+        ["A simple question", "A simple answer"],
+        "N97-FAD-007: mapped array/object parts are authoritative, not double-counted wrapper text"
+    );
+}
+
+#[test]
+fn n97_fad_008_inclusive_depth_preserves_last_supported_text() {
+    let nest = |levels| {
+        let mut v = json!("ordinary text");
+        for _ in 0..levels {
+            v = json!([v]);
+        }
+        v
+    };
+    assert_eq!(
+        ChatGptConnector::flatten_typed_content(&nest(15)),
+        "ordinary text"
+    );
+    assert_eq!(
+        ChatGptConnector::flatten_typed_content(&nest(16)),
+        "ordinary text",
+        "N97-FAD-008: inclusive supported depth preserves text"
+    );
+    assert!(ChatGptConnector::flatten_typed_content(&nest(17)).is_empty());
+}

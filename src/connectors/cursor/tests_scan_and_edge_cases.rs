@@ -1282,3 +1282,35 @@ fn wp_se_fad_02_existing_item_table_query_error_returns_err() {
         "SQLite query failure on existing ItemTable must propagate Err fail-closed"
     );
 }
+
+#[test]
+fn n97_fad_020_duplicate_store_uses_first_configured_namespace() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("globalStorage/state.vscdb");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    drop(create_test_db(&db));
+    let first = ScanRoot::remote(db.clone(), Origin::remote("fixture-first"), None);
+    let other = ScanRoot::remote(db, Origin::remote("fixture-other"), None);
+    for (expected, later) in [(&first, &other), (&other, &first)] {
+        let ctx = ScanContext::with_roots(
+            dir.path().to_path_buf(),
+            vec![expected.clone(), later.clone()],
+            None,
+        )
+        .without_local_default_stores();
+        let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Cursor test");
+        let roots = CursorConnector::source_roots(&ctx, &mut failures);
+        failures.finish().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].origin, expected.origin);
+        assert_ne!(
+            super::cursor_store_scope(expected),
+            super::cursor_store_scope(later)
+        );
+        assert_eq!(
+            super::cursor_scan_store_scope(&roots[0], &ctx),
+            super::cursor_store_scope(expected),
+            "N97-FAD-020: session deduplication uses the provenance selected by store discovery"
+        );
+    }
+}

@@ -543,6 +543,60 @@ pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
     }
 }
 
+/// A nonnegative integer on the provider wire may exceed the signed
+/// canonical storage range. It is still an observed API count, not absence.
+#[derive(Clone, Copy)]
+enum RawApiCount {
+    Missing,
+    Known(i64),
+    TooLarge,
+}
+
+impl RawApiCount {
+    fn read(value: Option<&Value>) -> Self {
+        match value.and_then(Value::as_u64) {
+            Some(value) => i64::try_from(value).map_or(Self::TooLarge, Self::Known),
+            None => Self::Missing,
+        }
+    }
+
+    fn or_else(self, alias: impl FnOnce() -> Self) -> Self {
+        match self {
+            Self::Missing => alias(),
+            count => count,
+        }
+    }
+
+    const fn known(self) -> Option<i64> {
+        match self {
+            Self::Known(value) => Some(value),
+            Self::Missing | Self::TooLarge => None,
+        }
+    }
+
+    const fn too_large(self) -> bool {
+        matches!(self, Self::TooLarge)
+    }
+
+    const fn positive(self) -> bool {
+        match self {
+            Self::Known(value) => value > 0,
+            Self::TooLarge => true,
+            Self::Missing => false,
+        }
+    }
+
+    fn add(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::TooLarge, _) | (_, Self::TooLarge) => Self::TooLarge,
+            (Self::Known(left), Self::Known(right)) => {
+                left.checked_add(right).map_or(Self::TooLarge, Self::Known)
+            }
+            (Self::Missing, right) | (right, Self::Missing) => right,
+        }
+    }
+}
+
 /// Normalize Gemini CLI's per-message `TokensSummary` into disjoint totals.
 /// The prompt includes cached input; generated thoughts are additional output.
 /// Tool-use prompt tokens are additional input. These semantics are documented
@@ -595,42 +649,36 @@ fn extract_gemini_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
 
     // Compaction preserves this same native shape, with numeric scalars only.
     let usage = extra.get("tokens");
-    let read = |key| {
-        usage
-            .and_then(|usage| usage.get(key))
-            .and_then(Value::as_i64)
-            .filter(|count| *count >= 0)
-    };
+    let read = |key| RawApiCount::read(usage.and_then(|usage| usage.get(key)));
     let prompt = read("input");
+    let raw_cached = read("cached");
     // An impossible cache subset must not inflate the known prompt or produce
     // negative input. Keep the prompt intact and decline that invalid split.
-    let cached = read("cached").filter(|cached| prompt.is_none_or(|prompt| *cached <= prompt));
+    let cached = raw_cached
+        .known()
+        .filter(|cached| prompt.known().is_none_or(|prompt| *cached <= prompt));
     let uncached = match (prompt, cached) {
-        (Some(prompt), Some(cached)) => prompt.checked_sub(cached),
+        (RawApiCount::Known(prompt), Some(cached)) => RawApiCount::Known(prompt - cached),
         (prompt, _) => prompt,
     };
-    // Missing components remain missing unless another recorded component is
-    // available. Never wrap/saturate an overflowing category into an API count.
-    let add = |left: Option<i64>, right: Option<i64>| match (left, right) {
-        (Some(left), Some(right)) => left.checked_add(right),
-        (left, right) => left.or(right),
-    };
-    let tool = read("tool");
-    let raw_output = read("output");
+    // Missing components may be substituted by another recorded component.
+    // An explicit oversized integer, or an overflowing sum, may not.
+    let input = uncached.add(read("tool"));
     let thinking = read("thoughts");
-    extracted.input_tokens = add(uncached, tool);
-    extracted.output_tokens = add(raw_output, thinking);
+    let output = read("output").add(thinking);
+    extracted.input_tokens = input.known();
+    extracted.output_tokens = output.known();
     extracted.cache_read_tokens = cached;
-    let input_overflow = uncached.is_some() && tool.is_some() && extracted.input_tokens.is_none();
-    let output_overflow =
-        raw_output.is_some() && thinking.is_some() && extracted.output_tokens.is_none();
     // Thinking is an informational subset of a valid inclusive output count.
-    // If both components were reported but their sum overflowed, do not let
-    // total_tokens() mistake that invalid output for genuine thinking-only
-    // usage. A missing output component still accepts recorded thoughts via
-    // add(None, thinking). Raw provider counts remain in the original extra.
-    extracted.thinking_tokens = thinking.filter(|_| extracted.output_tokens.is_some());
-    if input_overflow || output_overflow || extracted.has_token_data() {
+    // Do not turn unrepresentable output into genuine thinking-only usage.
+    extracted.thinking_tokens = thinking
+        .known()
+        .filter(|_| extracted.output_tokens.is_some());
+    if input.too_large()
+        || output.too_large()
+        || raw_cached.too_large()
+        || extracted.has_token_data()
+    {
         extracted.data_source = TokenDataSource::Api;
     }
     // `total` alone cannot identify input/output categories. Preserve it in
@@ -826,12 +874,7 @@ fn extract_opencode_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
         .filter(|v| v.is_object())
         .or_else(|| extra.get("usage").filter(|v| v.is_object()))
     {
-        let read_nonneg = |ptr: &str| {
-            tokens
-                .pointer(ptr)
-                .and_then(Value::as_i64)
-                .filter(|v| *v >= 0)
-        };
+        let read_nonneg = |ptr: &str| RawApiCount::read(tokens.pointer(ptr));
         let input = read_nonneg("/input").or_else(|| read_nonneg("/input_tokens"));
         let output = read_nonneg("/output").or_else(|| read_nonneg("/output_tokens"));
         let reasoning = read_nonneg("/reasoning").or_else(|| read_nonneg("/reasoning_tokens"));
@@ -842,26 +885,19 @@ fn extract_opencode_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
             .or_else(|| read_nonneg("/cacheWrite"))
             .or_else(|| read_nonneg("/cache_creation_tokens"));
 
-        // OpenCode zero-initializes `tokens` on message creation and populates
-        // real counts when the step completes; require at least one positive
-        // count so unpopulated zero-initialized structs still fall back to
-        // content estimation.
+        // The zero-initialized placeholder still uses estimates. A reported
+        // oversized integer is positive API evidence, not a missing or zero value.
         let has_positive_api_count = [input, output, reasoning, cache_read, cache_write]
             .into_iter()
-            .flatten()
-            .any(|v| v > 0);
+            .any(RawApiCount::positive);
         if has_positive_api_count {
-            extracted.input_tokens = input;
-            extracted.output_tokens = match (output, reasoning) {
-                (Some(output), Some(reasoning)) => output.checked_add(reasoning),
-                (None, Some(reasoning)) => Some(reasoning),
-                (output, None) => output,
-            };
-            // Do not turn an overflowed explicit output into a reasoning-only
-            // count; genuine reasoning-only usage already populated output.
-            extracted.thinking_tokens = reasoning.filter(|_| extracted.output_tokens.is_some());
-            extracted.cache_read_tokens = cache_read;
-            extracted.cache_creation_tokens = cache_write;
+            extracted.input_tokens = input.known();
+            extracted.output_tokens = output.add(reasoning).known();
+            extracted.thinking_tokens = reasoning
+                .known()
+                .filter(|_| extracted.output_tokens.is_some());
+            extracted.cache_read_tokens = cache_read.known();
+            extracted.cache_creation_tokens = cache_write.known();
             extracted.data_source = TokenDataSource::Api;
         }
     }
@@ -1432,6 +1468,139 @@ mod tests {
         assert_eq!(thinking_only.thinking_tokens, Some(1));
         assert_eq!(thinking_only.total_tokens(), Some(1));
         assert_eq!(thinking_only.data_source, TokenDataSource::Api);
+    }
+
+    #[test]
+    fn oversized_wire_counts_preserve_api_provenance_without_inventing_components() {
+        let extract = |agent: &str, extra: Value| {
+            extract_tokens_for_agent(agent, &extra, "12345678", "assistant")
+        };
+        for (agent, thinking_key) in [("gemini", "thoughts"), ("opencode", "reasoning")] {
+            for oversized in [i64::MAX as u64 + 1, u64::MAX] {
+                let output_only = extract(
+                    agent,
+                    serde_json::json!({
+                        "tokens": {"output": oversized}
+                    }),
+                );
+                assert_eq!(output_only.data_source, TokenDataSource::Api, "{agent}");
+                assert!(!output_only.has_token_data());
+                assert_eq!(output_only.total_tokens(), None);
+
+                let partial = extract(
+                    agent,
+                    serde_json::json!({
+                        "tokens": {"input": 7, "output": oversized, (thinking_key): 1}
+                    }),
+                );
+                assert_eq!(partial.data_source, TokenDataSource::Api, "{agent}");
+                assert_eq!(partial.input_tokens, Some(7));
+                assert_eq!(partial.output_tokens, None);
+                assert_eq!(partial.thinking_tokens, None);
+                assert_eq!(partial.total_tokens(), Some(7));
+
+                let thinking_overflow = extract(
+                    agent,
+                    serde_json::json!({
+                        "tokens": {"output": 5, (thinking_key): oversized}
+                    }),
+                );
+                assert_eq!(thinking_overflow.data_source, TokenDataSource::Api);
+                assert_eq!(thinking_overflow.output_tokens, None);
+                assert_eq!(thinking_overflow.thinking_tokens, None);
+                assert_eq!(thinking_overflow.total_tokens(), None);
+
+                let input_overflow = extract(
+                    agent,
+                    serde_json::json!({
+                        "tokens": {"input": oversized, "output": 3}
+                    }),
+                );
+                assert_eq!(input_overflow.data_source, TokenDataSource::Api);
+                assert_eq!(input_overflow.input_tokens, None);
+                assert_eq!(input_overflow.total_tokens(), Some(3));
+            }
+            let thinking_only = extract(agent, serde_json::json!({"tokens": {(thinking_key): 1}}));
+            assert_eq!(thinking_only.data_source, TokenDataSource::Api);
+            assert_eq!(thinking_only.output_tokens, Some(1));
+            assert_eq!(thinking_only.thinking_tokens, Some(1));
+            assert_eq!(thinking_only.total_tokens(), Some(1));
+
+            let checked_sum = extract(
+                agent,
+                serde_json::json!({
+                    "tokens": {"output": i64::MAX, (thinking_key): 1}
+                }),
+            );
+            assert_eq!(checked_sum.data_source, TokenDataSource::Api);
+            assert_eq!(checked_sum.total_tokens(), None);
+
+            let no_usage = extract(agent, serde_json::json!({}));
+            assert_eq!(no_usage.data_source, TokenDataSource::Estimated);
+            assert_eq!(no_usage.total_tokens(), Some(2));
+        }
+        let oversized = i64::MAX as u64 + 1;
+        let gemini_tool = extract(
+            "gemini",
+            serde_json::json!({
+                "tokens": {"input": oversized, "tool": 2, "output": 3}
+            }),
+        );
+        assert_eq!(gemini_tool.input_tokens, None);
+        assert_eq!(gemini_tool.total_tokens(), Some(3));
+        let gemini_cache = extract(
+            "gemini",
+            serde_json::json!({"tokens": {"cached": oversized}}),
+        );
+        assert_eq!(gemini_cache.data_source, TokenDataSource::Api);
+        assert_eq!(gemini_cache.cache_read_tokens, None);
+        assert_eq!(gemini_cache.total_tokens(), None);
+
+        let opencode_alias = extract(
+            "opencode",
+            serde_json::json!({
+                "usage": {"input_tokens": 7, "output_tokens": oversized, "reasoning_tokens": 1}
+            }),
+        );
+        assert_eq!(opencode_alias.data_source, TokenDataSource::Api);
+        assert_eq!(opencode_alias.output_tokens, None);
+        assert_eq!(opencode_alias.thinking_tokens, None);
+        assert_eq!(opencode_alias.total_tokens(), Some(7));
+        let opencode_primary = extract(
+            "opencode",
+            serde_json::json!({
+                "tokens": {"output": oversized, "output_tokens": 9, "reasoning": 1}
+            }),
+        );
+        assert_eq!(opencode_primary.data_source, TokenDataSource::Api);
+        assert_eq!(opencode_primary.output_tokens, None);
+        assert_eq!(opencode_primary.total_tokens(), None);
+        let opencode_malformed = extract(
+            "opencode",
+            serde_json::json!({
+                "tokens": {"output": "malformed", "output_tokens": 9}
+            }),
+        );
+        assert_eq!(opencode_malformed.data_source, TokenDataSource::Api);
+        assert_eq!(opencode_malformed.output_tokens, Some(9));
+        let opencode_cache = extract(
+            "opencode",
+            serde_json::json!({
+                "usage": {"cacheRead": oversized}
+            }),
+        );
+        assert_eq!(opencode_cache.data_source, TokenDataSource::Api);
+        assert_eq!(opencode_cache.cache_read_tokens, None);
+        assert_eq!(opencode_cache.total_tokens(), None);
+
+        let placeholder = extract(
+            "opencode",
+            serde_json::json!({
+                "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+            }),
+        );
+        assert_eq!(placeholder.data_source, TokenDataSource::Estimated);
+        assert_eq!(placeholder.total_tokens(), Some(2));
     }
 
     #[test]

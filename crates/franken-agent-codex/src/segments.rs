@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::reader::{is_compressed_rollout, rollout_session_path};
-use crate::connectors::scan::ScanRoot;
+use franken_agent_scan_core::ScanRoot;
 
 const UUID_LEN: usize = 36;
 

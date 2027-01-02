@@ -1,0 +1,29 @@
+[package]
+name = "franken-agent-codex"
+version = "0.3.11"
+edition = "2024"
+license = "MIT"
+description = "Read-only Codex rollout discovery and streaming transcript parser"
+publish = false
+
+[features]
+default = []
+codex-zstd = ["dep:zstd"]
+
+[dependencies]
+anyhow = "1"
+dirs = "7"
+franken-agent-discovery = { path = "../franken-agent-discovery", version = "0.3.11", features = ["tracing"] }
+franken-agent-scan-core = { path = "../franken-agent-scan-core", version = "0.3.11", features = ["provider-utils"] }
+franken-agent-types = { path = "../franken-agent-types", version = "0.3.11", features = ["normalized"] }
+serde_json = "1"
+tracing = "0.1"
+walkdir = "2"
+zstd = { version = "0.13", default-features = false, optional = true }
+
+[dev-dependencies]
+franken-agent-token-usage = { path = "../franken-agent-token-usage", version = "0.3.11" }
+tempfile = "3.27"
+
+[lints]
+workspace = true

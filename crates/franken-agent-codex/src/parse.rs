@@ -9,13 +9,12 @@ use super::reader;
 use super::subagent::{SubagentEvidence, classify_session_meta};
 use super::token_usage_accumulation;
 use super::user_prompts;
-use crate::connectors::scan::ScanContext;
-use crate::connectors::utils::read_capped;
-use crate::connectors::{
-    extract_invocations_from_content_blocks, flatten_content, parse_timestamp,
+use franken_agent_scan_core::ScanContext;
+use franken_agent_scan_core::utils::{
+    extract_invocations_from_content_blocks, flatten_content, parse_timestamp, read_capped,
     unwrap_skill_invocations,
 };
-use crate::types::{NormalizedInvocation, NormalizedMessage};
+use franken_agent_types::{NormalizedInvocation, NormalizedMessage};
 
 impl CodexConnector {
     pub(super) fn is_token_usage_target_message(message: &NormalizedMessage) -> bool {

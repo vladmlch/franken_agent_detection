@@ -21,9 +21,9 @@ use anyhow::Result;
 
 use discovery::{scan_codex_with_callback, scan_codex_with_hooks};
 
-use super::scan::{DiscoveredSourceFile, ScanContext, SourceScanHooks};
-use super::{Connector, franken_detection_for_connector};
-use crate::types::{DetectionResult, NormalizedConversation};
+use franken_agent_discovery::franken_detection_for_connector;
+use franken_agent_scan_core::{Connector, DiscoveredSourceFile, ScanContext, SourceScanHooks};
+use franken_agent_types::{DetectionResult, NormalizedConversation};
 
 pub struct CodexConnector;
 

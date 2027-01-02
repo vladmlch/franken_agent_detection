@@ -7,9 +7,8 @@ use tempfile::TempDir;
 
 use super::CodexConnector;
 use super::discovery::FileScanMetadata;
-use crate::connectors::Connector;
-use crate::connectors::scan::{DiscoveredSourceRole, ScanContext, ScanRoot};
-use crate::connectors::token_extraction::{TokenDataSource, extract_codex_tokens};
+use franken_agent_scan_core::{Connector, DiscoveredSourceRole, ScanContext, ScanRoot};
+use franken_agent_token_usage::{TokenDataSource, extract_codex_tokens};
 
 // =====================================================
 // Constructor Tests
@@ -308,6 +307,7 @@ fn scan_parses_modern_response_item_output_text_and_tool_calls() {
     // `custom_tool_call`, `custom_tool_call_output`). None of these were
     // captured before, silently dropping assistant output and tool activity.
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
         .join("fixtures")
         .join("codex");
 

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use super::super::utils::MAX_SCAN_FILE_BYTES;
+use franken_agent_scan_core::utils::MAX_SCAN_FILE_BYTES;
 
 const PROGRESS_LINE_STRIDE: usize = 1024;
 /// Maximum single JSONL line buffered by [`Records`] before draining to the

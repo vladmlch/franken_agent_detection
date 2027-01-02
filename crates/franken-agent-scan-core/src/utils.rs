@@ -3,10 +3,11 @@
 mod capped;
 
 use anyhow::Context;
+use franken_agent_types as types;
 use std::path::{Path, PathBuf};
 
 /// Read an environment variable, trimming whitespace and treating empty strings as unset.
-pub(crate) fn env_var_nonempty(key: &str) -> Option<String> {
+pub fn env_var_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().and_then(|value| {
         let trimmed = value.trim();
         if trimmed.is_empty() {
@@ -18,7 +19,7 @@ pub(crate) fn env_var_nonempty(key: &str) -> Option<String> {
 }
 
 /// Read an environment variable as a filesystem path, ignoring empty strings.
-pub(crate) fn env_path_nonempty(key: &str) -> Option<PathBuf> {
+pub fn env_path_nonempty(key: &str) -> Option<PathBuf> {
     env_var_nonempty(key).map(PathBuf::from)
 }
 
@@ -40,7 +41,7 @@ pub(crate) fn env_path_nonempty(key: &str) -> Option<PathBuf> {
 /// Invalid policy input is an error, never an empty policy. Relative entries
 /// require a usable working directory; absolute entries do not. Entries are
 /// literal filesystem paths (no shell or tilde expansion).
-pub(crate) fn excluded_scan_paths_from_env() -> anyhow::Result<Vec<PathBuf>> {
+pub fn excluded_scan_paths_from_env() -> anyhow::Result<Vec<PathBuf>> {
     let value = match std::env::var("CASS_EXCLUDE_PATHS") {
         Ok(value) => value,
         Err(std::env::VarError::NotPresent) => return Ok(Vec::new()),
@@ -139,7 +140,7 @@ fn resolve_existing_ancestor(path: &Path) -> std::io::Result<PathBuf> {
 /// resolved is treated as excluded: failing to establish where it lives is no
 /// evidence that it is outside every excluded directory.
 #[must_use]
-pub(crate) fn path_is_excluded(path: &Path, excluded_paths: &[PathBuf]) -> bool {
+pub fn path_is_excluded(path: &Path, excluded_paths: &[PathBuf]) -> bool {
     if excluded_paths.is_empty() {
         return false;
     }
@@ -166,7 +167,7 @@ pub(crate) fn path_is_excluded(path: &Path, excluded_paths: &[PathBuf]) -> bool 
 
 /// Maximum session-store file size connectors will read into memory
 /// (100 MiB), matching the chatgpt connector's policy.
-pub(crate) const MAX_SCAN_FILE_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_SCAN_FILE_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Read a session-store file to a string under the project's size cap.
 ///
@@ -174,24 +175,23 @@ pub(crate) const MAX_SCAN_FILE_BYTES: u64 = 100 * 1024 * 1024;
 /// read itself consumes at most [`MAX_SCAN_FILE_BYTES`] plus one probe byte,
 /// including when metadata fails or the source grows during the read. Returns
 /// `Ok(None)` when the file exceeds the cap; callers decide how to log it.
-pub(crate) fn read_capped(path: &Path) -> std::io::Result<Option<String>> {
+pub fn read_capped(path: &Path) -> std::io::Result<Option<String>> {
     capped::read_capped(path)
 }
 
 /// Apply the same opened-file byte limit before decrypting a binary store.
-#[cfg(feature = "chatgpt")]
-pub(crate) fn read_capped_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+pub fn read_capped_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     capped::read_capped_bytes(path)
 }
 
 /// Wrap a streaming reader in the shared scan byte budget.
-pub(crate) const fn capped_scan_reader<R: std::io::Read>(reader: R) -> capped::CappedReader<R> {
+pub const fn capped_scan_reader<R: std::io::Read>(reader: R) -> capped::CappedReader<R> {
     capped::CappedReader::new(reader, MAX_SCAN_FILE_BYTES)
 }
 
 /// Verify that an already-opened [`std::fs::File`] descriptor refers to a
 /// regular file, rejecting directories, FIFOs, sockets, and device nodes.
-pub(crate) fn ensure_regular_file_fd(file: &std::fs::File) -> std::io::Result<()> {
+pub fn ensure_regular_file_fd(file: &std::fs::File) -> std::io::Result<()> {
     if !file.metadata()?.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -248,7 +248,7 @@ const fn unix_o_nofollow() -> Option<i32> {
 /// open-time TOCTOU window) as well as directories, FIFOs, sockets, and device
 /// nodes. Pre-checking `symlink_metadata` avoids blocking on a FIFO or
 /// triggering device-open side effects before the kernel opens the path.
-pub(crate) fn open_regular_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+pub fn open_regular_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
     let link_meta = std::fs::symlink_metadata(path)?;
     let link_type = link_meta.file_type();
     #[cfg(unix)]
@@ -309,7 +309,7 @@ pub(crate) fn open_regular_no_follow(path: &Path) -> std::io::Result<std::fs::Fi
 /// letting them seed a conversation title yields boilerplate for a large
 /// share of real sessions (3/12 recently-modified codex sessions sampled).
 #[must_use]
-pub(crate) fn is_injected_context_message(content: &str) -> bool {
+pub fn is_injected_context_message(content: &str) -> bool {
     const PREFIXES: [&str; 11] = [
         "# AGENTS.md instructions",
         "<environment_context>",
@@ -336,7 +336,7 @@ pub(crate) fn is_injected_context_message(content: &str) -> bool {
 /// that need stronger root-level normalization should canonicalize the much
 /// smaller root set separately.
 #[must_use]
-pub(crate) fn dedupe_path_key(path: &std::path::Path) -> PathBuf {
+pub fn dedupe_path_key(path: &std::path::Path) -> PathBuf {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -349,7 +349,7 @@ pub(crate) fn dedupe_path_key(path: &std::path::Path) -> PathBuf {
 /// scan. Unix device+inode covers hard links and symlinked ancestors; other
 /// platforms (or an unreadable path) fall back to canonical path identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum FileIdentityKey {
+pub enum FileIdentityKey {
     #[cfg(unix)]
     Unix {
         dev: u64,
@@ -359,7 +359,7 @@ pub(crate) enum FileIdentityKey {
 }
 
 #[must_use]
-pub(crate) fn file_identity_key(path: &std::path::Path) -> FileIdentityKey {
+pub fn file_identity_key(path: &std::path::Path) -> FileIdentityKey {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -751,7 +751,7 @@ fn extract_content_part(item: &serde_json::Value) -> Option<String> {
 
 /// Local fix (cass review 2026-11-02, F2): lets a connector add its own block
 /// types while reusing the shared per-block projection unchanged.
-pub(crate) fn projection_content_part(item: &serde_json::Value) -> Option<String> {
+pub fn projection_content_part(item: &serde_json::Value) -> Option<String> {
     extract_content_part(item)
 }
 
@@ -766,7 +766,7 @@ pub(crate) fn projection_content_part(item: &serde_json::Value) -> Option<String
 #[must_use]
 pub fn extract_invocations_from_content_blocks(
     val: &serde_json::Value,
-) -> Vec<crate::types::NormalizedInvocation> {
+) -> Vec<types::NormalizedInvocation> {
     let Some(arr) = val.as_array() else {
         return Vec::new();
     };
@@ -787,7 +787,7 @@ pub fn extract_invocations_from_content_blocks(
             .map(std::string::ToString::to_string);
         let input = item.get("input");
 
-        invocations.push(crate::types::NormalizedInvocation {
+        invocations.push(types::NormalizedInvocation {
             kind: "tool".to_string(),
             name: raw_name.to_string(),
             raw_name: None,
@@ -815,7 +815,7 @@ const SKILL_WRAPPERS: &[(&str, &[&str])] = &[
 /// skill name lives inside the `input` / `arguments` object (`name` or `skill`). This rewrites
 /// matching invocations to `kind: "skill"` with the inner name, preserving `raw_name` for
 /// traceability. Non-matching invocations are left unchanged.
-pub fn unwrap_skill_invocations(invocations: &mut [crate::types::NormalizedInvocation]) {
+pub fn unwrap_skill_invocations(invocations: &mut [types::NormalizedInvocation]) {
     for inv in invocations.iter_mut() {
         if let Some((_, keys)) = SKILL_WRAPPERS.iter().find(|(name, _)| *name == inv.name)
             && let Some(inner_name) = inv.arguments.as_ref().and_then(|args| {
@@ -1251,7 +1251,7 @@ mod tests {
 
     #[test]
     fn unwrap_skill_invocations_rewrites_skill_wrapper() {
-        let mut invocations = vec![crate::types::NormalizedInvocation {
+        let mut invocations = vec![types::NormalizedInvocation {
             kind: "tool".to_string(),
             name: "skill".to_string(),
             raw_name: None,
@@ -1266,7 +1266,7 @@ mod tests {
 
     #[test]
     fn unwrap_skill_invocations_rewrites_load_skill_wrapper() {
-        let mut invocations = vec![crate::types::NormalizedInvocation {
+        let mut invocations = vec![types::NormalizedInvocation {
             kind: "tool".to_string(),
             name: "load_skill".to_string(),
             raw_name: None,
@@ -1281,7 +1281,7 @@ mod tests {
 
     #[test]
     fn unwrap_skill_invocations_leaves_non_wrappers_unchanged() {
-        let mut invocations = vec![crate::types::NormalizedInvocation {
+        let mut invocations = vec![types::NormalizedInvocation {
             kind: "tool".to_string(),
             name: "Read".to_string(),
             raw_name: None,
@@ -1296,7 +1296,7 @@ mod tests {
 
     #[test]
     fn unwrap_skill_invocations_no_inner_name_leaves_unchanged() {
-        let mut invocations = vec![crate::types::NormalizedInvocation {
+        let mut invocations = vec![types::NormalizedInvocation {
             kind: "tool".to_string(),
             name: "skill".to_string(),
             raw_name: None,

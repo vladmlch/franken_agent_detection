@@ -6,7 +6,7 @@ pub mod antigravity;
 #[cfg(feature = "chatgpt")]
 pub mod chatgpt;
 pub mod claude_code;
-pub mod codex;
+pub use franken_agent_codex as codex;
 #[cfg(feature = "cursor")]
 pub mod cursor;
 pub mod devin;
@@ -20,9 +20,9 @@ pub mod qwen;
 // Local fix (cass review 2026-11-02 F5, generalized by F9): store-style
 // SQLite connectors share one checked-scan collector so a store that
 // cannot be read fails the scan instead of hiding.
-pub(crate) mod checked_scan;
+pub(crate) use franken_agent_scan_core::checked_scan;
 pub(crate) mod sqlite_dependencies;
-pub mod utils;
+pub use franken_agent_scan_core::utils;
 pub mod workspace_cache;
 
 #[cfg(test)]

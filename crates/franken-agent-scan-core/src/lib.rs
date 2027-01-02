@@ -2,8 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "provider-utils")]
+#[doc(hidden)]
+pub mod checked_scan;
 pub mod path_trie;
 pub mod scan;
+#[cfg(feature = "provider-utils")]
+#[doc(hidden)]
+pub mod utils;
 
 pub use path_trie::PathTrie;
 pub use scan::*;

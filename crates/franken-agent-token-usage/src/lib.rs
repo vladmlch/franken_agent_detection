@@ -239,7 +239,9 @@ pub fn extract_claude_code_tokens(extra: &Value) -> ExtractedTokenUsage {
         .map(|name| normalize_model(name).provider);
 
     let compact_usage = extra.pointer("/cass/token_usage");
-    let usage_block = compact_usage.or_else(|| extra.pointer("/message/usage")).or_else(|| extra.get("usage"));
+    let usage_block = compact_usage
+        .or_else(|| extra.pointer("/message/usage"))
+        .or_else(|| extra.get("usage"));
     let input_tokens = usage_block.and_then(|u| read_nonneg_i64(u, &["input_tokens"]));
     let thinking_tokens =
         usage_block.and_then(|u| read_nonneg_i64(u, &["thinking_tokens", "reasoning_tokens"]));
@@ -513,16 +515,13 @@ pub fn extract_codex_tokens(extra: &Value) -> ExtractedTokenUsage {
         .or_else(|| read_nonempty_str(extra.pointer("/payload/service_tier")))
         .or_else(|| read_nonempty_str(extra.pointer("/response/service_tier")));
 
-    let model_name = first_nonblank_string(
-        extra,
-        &["/model", "/cass/model", "/response/model"],
-    )
-    .or_else(|| {
-        (extra.get("type").and_then(Value::as_str) == Some("token_usage_record"))
-            .then(|| first_nonblank_string(extra, &["/payload/model"]))
-            .flatten()
-    })
-    .map(String::from);
+    let model_name = first_nonblank_string(extra, &["/model", "/cass/model", "/response/model"])
+        .or_else(|| {
+            (extra.get("type").and_then(Value::as_str) == Some("token_usage_record"))
+                .then(|| first_nonblank_string(extra, &["/payload/model"]))
+                .flatten()
+        })
+        .map(String::from);
 
     let provider = model_name
         .as_deref()

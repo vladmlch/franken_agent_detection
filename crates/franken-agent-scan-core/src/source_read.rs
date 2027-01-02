@@ -318,7 +318,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("ok.txt");
         fs::write(&file, "payload").unwrap();
-        assert_eq!(read_regular_file_string_bounded(&file, 7).unwrap(), "payload");
+        assert_eq!(
+            read_regular_file_string_bounded(&file, 7).unwrap(),
+            "payload"
+        );
         let err = read_regular_file_bounded(&file, 6).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
         let err = open_regular_file_no_follow(dir.path()).unwrap_err();
@@ -490,7 +493,10 @@ mod n93_source_read_tests {
         let dir = std::env::temp_dir().join(format!(
             "n93-scan-reg-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let file_path = dir.join("sample.jsonl");
@@ -508,7 +514,10 @@ mod n93_source_read_tests {
         let dir = std::env::temp_dir().join(format!(
             "n93-scan-sym-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("target.jsonl");
@@ -517,7 +526,10 @@ mod n93_source_read_tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let err = open_regular_file_no_follow(&link).expect_err("symlink must be rejected");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(err.to_string().contains("symlink"), "unexpected error: {err}");
+        assert!(
+            err.to_string().contains("symlink"),
+            "unexpected error: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -526,12 +538,18 @@ mod n93_source_read_tests {
         let dir = std::env::temp_dir().join(format!(
             "n93-scan-dir-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let err = open_regular_file_no_follow(&dir).expect_err("directory must be rejected");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(err.to_string().contains("not a regular file"), "unexpected error: {err}");
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "unexpected error: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -539,7 +557,10 @@ mod n93_source_read_tests {
     fn n93_open_regular_file_no_follow_missing_path_returns_not_found() {
         let missing = std::env::temp_dir().join(format!(
             "n93-scan-missing-{}.jsonl",
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let err = open_regular_file_no_follow(&missing).expect_err("missing path must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);

@@ -12,8 +12,7 @@ use franken_agent_detection::{
     is_gemini_session_file, normalize_model, reindex_messages, summarize_conversation_usage,
 };
 use franken_agent_scan_core::source_read::{
-    FileSnapshot, open_regular_file_no_follow, read_regular_file_bounded,
-    verify_snapshot_unchanged,
+    FileSnapshot, open_regular_file_no_follow, read_regular_file_bounded, verify_snapshot_unchanged,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -35,13 +34,19 @@ fn fad_n95_wp1_all_ten_connectors_registered_and_canonical() {
     .into_iter()
     .collect();
     let known: BTreeSet<&str> = KNOWN_CONNECTORS.iter().copied().collect();
-    assert_eq!(known, expected, "all 10 canonical connectors must be preserved");
+    assert_eq!(
+        known, expected,
+        "all 10 canonical connectors must be preserved"
+    );
 
     let factories: BTreeSet<&str> = get_connector_factories()
         .into_iter()
         .map(|(slug, _)| canonical_connector_slug(slug).expect("canonical slug"))
         .collect();
-    assert_eq!(factories, expected, "all 10 connector factories must be compiled under --all-features");
+    assert_eq!(
+        factories, expected,
+        "all 10 connector factories must be compiled under --all-features"
+    );
 }
 
 #[test]
@@ -62,11 +67,20 @@ fn fad_n95_wp2_discovery_override_and_gemini_filename_boundaries() {
     assert_eq!(report.installed_agents[0].slug, "codex");
     assert!(report.installed_agents[0].detected);
 
-    assert!(is_gemini_session_file(std::path::Path::new("/tmp/chats/session-2027.json")));
-    assert!(!is_gemini_session_file(std::path::Path::new("/tmp/other/session-2027.json")));
-    assert!(!is_gemini_session_file(std::path::Path::new("/tmp/chats/notes.txt")));
+    assert!(is_gemini_session_file(std::path::Path::new(
+        "/tmp/chats/session-2027.json"
+    )));
+    assert!(!is_gemini_session_file(std::path::Path::new(
+        "/tmp/other/session-2027.json"
+    )));
+    assert!(!is_gemini_session_file(std::path::Path::new(
+        "/tmp/chats/notes.txt"
+    )));
     let home = PathBuf::from("/home/tester");
-    assert_eq!(expand_leading_tilde("~/proj", Some(home.as_path())), PathBuf::from("/home/tester/proj"));
+    assert_eq!(
+        expand_leading_tilde("~/proj", Some(home.as_path())),
+        PathBuf::from("/home/tester/proj")
+    );
 }
 
 #[test]
@@ -76,13 +90,19 @@ fn fad_n95_wp3_scan_core_bounded_read_and_snapshot_tamper_detection() {
     fs::write(&file, b"{\"role\":\"user\"}\n").expect("write");
     let bounded = read_regular_file_bounded(&file, 64).expect("bounded ok");
     assert_eq!(bounded, b"{\"role\":\"user\"}\n");
-    assert!(read_regular_file_bounded(&file, 4).is_err(), "oversized read must fail");
+    assert!(
+        read_regular_file_bounded(&file, 4).is_err(),
+        "oversized read must fail"
+    );
 
     let opened = open_regular_file_no_follow(&file).expect("open");
     let snap = FileSnapshot::from_metadata(&opened.metadata().expect("meta"));
     verify_snapshot_unchanged(&opened, &file, &snap).expect("unchanged");
     fs::write(&file, b"{\"role\":\"user\",\"extra\":true}\n").expect("mutate");
-    assert!(verify_snapshot_unchanged(&opened, &file, &snap).is_err(), "mutated file must fail snapshot verification");
+    assert!(
+        verify_snapshot_unchanged(&opened, &file, &snap).is_err(),
+        "mutated file must fail snapshot verification"
+    );
 }
 
 #[test]
@@ -121,7 +141,10 @@ fn fad_n95_wp4_token_usage_model_normalization_and_summary_invariants() {
 #[test]
 fn fad_n95_wp5_path_mapping_separators_and_normalized_roundtrip() {
     let mapping = PathMapping::new("/remote/ws/", "/local/ws/");
-    assert_eq!(mapping.apply("/remote/ws/src/lib.rs").as_deref(), Some("/local/ws/src/lib.rs"));
+    assert_eq!(
+        mapping.apply("/remote/ws/src/lib.rs").as_deref(),
+        Some("/local/ws/src/lib.rs")
+    );
     assert_eq!(mapping.apply("/remote/ws2/src/lib.rs"), None);
 
     let mut msgs = vec![

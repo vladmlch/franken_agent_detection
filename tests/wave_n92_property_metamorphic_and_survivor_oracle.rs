@@ -8,7 +8,11 @@ use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 
-fn scan_iso(conn: &dyn Connector, root: &Path, since_ts: Option<i64>) -> Vec<NormalizedConversation> {
+fn scan_iso(
+    conn: &dyn Connector,
+    root: &Path,
+    since_ts: Option<i64>,
+) -> Vec<NormalizedConversation> {
     let ctx = ScanContext::with_roots(
         root.to_path_buf(),
         vec![ScanRoot::local(root.to_path_buf())],
@@ -50,7 +54,10 @@ fn wave_n92_metamorphic_since_ts_monotonicity_and_idempotence() {
         let c_perturbed = scan_iso(&conn, &root, None);
         assert_eq!(c_perturbed.len(), 1);
         assert_eq!(c_perturbed[0].messages.len(), c_none[0].messages.len());
-        assert_eq!(c_perturbed[0].messages[0].content, c_none[0].messages[0].content);
+        assert_eq!(
+            c_perturbed[0].messages[0].content,
+            c_none[0].messages[0].content
+        );
     }
 
     {

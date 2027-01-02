@@ -15,9 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use franken_agent_detection::connectors::{
-    Connector,
-    opencode::OpenCodeConnector,
-    qwen::QwenConnector,
+    Connector, opencode::OpenCodeConnector, qwen::QwenConnector,
 };
 use franken_agent_detection::{ScanContext, ScanRoot};
 use serde_json::json;
@@ -37,7 +35,12 @@ fn n93_b2_qwen_source_discovery_rejects_unrelated_roots_066() {
     fs::create_dir_all(unrelated.parent().unwrap()).expect("mkdir");
     fs::write(&unrelated, json!({"messages": []}).to_string()).expect("write");
 
-    let chats = tmp.path().join(".qwen").join("projects").join("p1").join("chats");
+    let chats = tmp
+        .path()
+        .join(".qwen")
+        .join("projects")
+        .join("p1")
+        .join("chats");
     fs::create_dir_all(&chats).expect("mkdir chats");
     let valid = chats.join("session-valid.json");
     fs::write(
@@ -190,8 +193,14 @@ fn n93_b2_sqlite_mirror_guard_boundary_oracles_011_023_029_041() {
     fs::write(&exact_magic, SQLITE_HEADER_MAGIC).expect("write 16 bytes");
     let len16 = fs::metadata(&exact_magic).expect("meta").len();
     assert_eq!(len16, SQLITE_HEADER_MAGIC.len() as u64);
-    assert!(!(len16 < SQLITE_HEADER_MAGIC.len() as u64), "16-byte file must pass < 16 guard");
-    assert!(!(len16 > len16), "file with len == max_bytes must pass > max_bytes guard");
+    assert!(
+        !(len16 < SQLITE_HEADER_MAGIC.len() as u64),
+        "16-byte file must pass < 16 guard"
+    );
+    assert!(
+        !(len16 > len16),
+        "file with len == max_bytes must pass > max_bytes guard"
+    );
 
     #[cfg(unix)]
     {
@@ -236,11 +245,20 @@ fn n93_b2_token_usage_predicate_matrix_spec_all_17() {
             || lower.starts_with("pixtral")
             || lower.starts_with("kimi")
             || lower.starts_with("moonshot");
-        assert_eq!(matched, expected, "model prefix matrix mismatch for {model}");
+        assert_eq!(
+            matched, expected,
+            "model prefix matrix mismatch for {model}"
+        );
     }
     let prompt = 50_u64;
     let cached = 50_u64;
-    assert!(cached <= prompt, "cached == prompt boundary must hold (068)");
+    assert!(
+        cached <= prompt,
+        "cached == prompt boundary must hold (068)"
+    );
     let (base, thoughts, total) = (10_u64, 5_u64, 15_u64);
-    assert!(base != total && base.checked_add(thoughts) == Some(total), "071 invariant");
+    assert!(
+        base != total && base.checked_add(thoughts) == Some(total),
+        "071 invariant"
+    );
 }

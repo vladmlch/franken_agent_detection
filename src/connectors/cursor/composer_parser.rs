@@ -266,69 +266,67 @@ impl CursorConnector {
                 },
             ) {
                 Ok(rows) => {
-                // The header records are read inside the evidence build,
-                // strictly after the composerData capture above.
-                let local_evidence = Self::composer_subagent_evidence(&rows, &conn, db_path, tick);
-                // Round-7 N6: the evidence of the exact rows and headers being
-                // emitted is merged into any earlier cross-store evidence
-                // before resolving verdicts — the earlier pass may have run
-                // before these rows were committed, and the current data can
-                // still prove a subagent it missed (an own header that says
-                // isSubagent=false but carries a parent id is a subagent with
-                // that parent, never a main). The merge extends the shared map
-                // in place (round-10 O5): positives/parents and store
-                // uncertainty captured here stay visible to every later store
-                // and to the targeted-lookup pass of this scan.
-                let evidence = if let Some(ev) = external_evidence {
-                    Self::extend_subagent_evidence(ev, &local_evidence);
-                    &*ev
-                } else {
-                    &local_evidence
-                };
-                // Own-header records for the false verdict: `local_evidence`
-                // .headers is exactly the post-row (late) header map — the
-                // only read of this store's headers ran after the row fold
-                // above (round-6/8/9 rulings). Cross-store headers merge into
-                // `evidence` for positives but never certify a false here.
-                let own_headers = &local_evidence.headers;
-                for (key, cell) in &rows {
-                    let ComposerDataCell::Text(value) = cell else {
-                        continue;
+                    // The header records are read inside the evidence build,
+                    // strictly after the composerData capture above.
+                    let local_evidence =
+                        Self::composer_subagent_evidence(&rows, &conn, db_path, tick);
+                    // Round-7 N6: the evidence of the exact rows and headers being
+                    // emitted is merged into any earlier cross-store evidence
+                    // before resolving verdicts — the earlier pass may have run
+                    // before these rows were committed, and the current data can
+                    // still prove a subagent it missed (an own header that says
+                    // isSubagent=false but carries a parent id is a subagent with
+                    // that parent, never a main). The merge extends the shared map
+                    // in place (round-10 O5): positives/parents and store
+                    // uncertainty captured here stay visible to every later store
+                    // and to the targeted-lookup pass of this scan.
+                    let evidence = if let Some(ev) = external_evidence {
+                        Self::extend_subagent_evidence(ev, &local_evidence);
+                        &*ev
+                    } else {
+                        &local_evidence
                     };
-                    // Each composer runs its own bubble range query.
-                    tick();
-                    if let Some(mut conv) = Self::parse_composer_data(
-                        key,
-                        value,
-                        db_path,
-                        since_ts,
-                        &mut seen_ids,
-                        Some(&conn),
-                    ) {
-                        if let Some(id) = conv.external_id.clone() {
-                            let own_header_false = Self::own_header_certifies_false(
-                                &id,
-                                own_headers,
-                                evidence,
-                                db_path,
-                            );
-                            Self::apply_subagent_verdict(
-                                &mut conv,
-                                &id,
-                                evidence,
-                                own_header_false,
-                            );
+                    // Own-header records for the false verdict: `local_evidence`
+                    // .headers is exactly the post-row (late) header map — the
+                    // only read of this store's headers ran after the row fold
+                    // above (round-6/8/9 rulings). Cross-store headers merge into
+                    // `evidence` for positives but never certify a false here.
+                    let own_headers = &local_evidence.headers;
+                    for (key, cell) in &rows {
+                        let ComposerDataCell::Text(value) = cell else {
+                            continue;
+                        };
+                        // Each composer runs its own bubble range query.
+                        tick();
+                        if let Some(mut conv) = Self::parse_composer_data(
+                            key,
+                            value,
+                            db_path,
+                            since_ts,
+                            &mut seen_ids,
+                            Some(&conn),
+                        ) {
+                            if let Some(id) = conv.external_id.clone() {
+                                let own_header_false = Self::own_header_certifies_false(
+                                    &id,
+                                    own_headers,
+                                    evidence,
+                                    db_path,
+                                );
+                                Self::apply_subagent_verdict(
+                                    &mut conv,
+                                    &id,
+                                    evidence,
+                                    own_header_false,
+                                );
+                            }
+                            convs.push(conv);
                         }
-                        convs.push(conv);
                     }
                 }
-            }
                 Err(e) => {
                     return Err(e).with_context(|| {
-                        format!(
-                            "cursor: composerData query failed in {}",
-                            db_path.display()
-                        )
+                        format!("cursor: composerData query failed in {}", db_path.display())
                     });
                 }
             },

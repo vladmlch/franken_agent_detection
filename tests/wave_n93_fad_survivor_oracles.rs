@@ -11,24 +11,19 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use franken_agent_detection::connectors::{
-    Connector,
-    chatgpt::ChatGptConnector,
-    cursor::CursorConnector,
-    devin::DevinConnector,
-    gemini::GeminiConnector,
-    qwen::QwenConnector,
+    Connector, chatgpt::ChatGptConnector, cursor::CursorConnector, devin::DevinConnector,
+    gemini::GeminiConnector, qwen::QwenConnector,
+};
+use franken_agent_detection::types::{
+    NormalizedConversation, NormalizedMessage, agent_name_matches_filter,
 };
 use franken_agent_detection::{
     AgentDetectOptions, AgentDetectRootOverride, DiscoveredSourceFile, DiscoveredSourceRole,
     Origin, PathMapping, ScanContext, ScanRoot, detect_installed_agents,
     franken_detection_for_connector, is_gemini_session_file,
 };
-use franken_agent_detection::types::{
-    NormalizedConversation, NormalizedMessage, agent_name_matches_filter,
-};
 use franken_agent_scan_core::source_read::{
-    FileSnapshot, open_regular_file_no_follow, read_regular_file_bounded,
-    verify_snapshot_unchanged,
+    FileSnapshot, open_regular_file_no_follow, read_regular_file_bounded, verify_snapshot_unchanged,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -160,11 +155,17 @@ fn n93_discovered_source_file_metadata_change_detects_size_and_mtime() {
     )
     .with_fs_metadata();
 
-    assert!(!snap.fs_metadata_changed(), "unchanged file must not report changed");
+    assert!(
+        !snap.fs_metadata_changed(),
+        "unchanged file must not report changed"
+    );
 
     // Different size -> changed.
     fs::write(&path, b"alpha-extended").expect("rewrite larger");
-    assert!(snap.fs_metadata_changed(), "size change must report changed");
+    assert!(
+        snap.fs_metadata_changed(),
+        "size change must report changed"
+    );
 
     // Re-snapshot and delete -> changed.
     let snap2 = DiscoveredSourceFile::new(
@@ -176,7 +177,10 @@ fn n93_discovered_source_file_metadata_change_detects_size_and_mtime() {
     )
     .with_fs_metadata();
     fs::remove_file(&path).expect("remove");
-    assert!(snap2.fs_metadata_changed(), "deleted file must report changed");
+    assert!(
+        snap2.fs_metadata_changed(),
+        "deleted file must report changed"
+    );
 }
 
 #[test]
@@ -197,7 +201,10 @@ fn n93_source_read_empty_snapshot_and_changed_path_or_fd() {
     let f_data = open_regular_file_no_follow(&data).expect("open data");
     let s_data = FileSnapshot::from_metadata(&f_data.metadata().expect("meta"));
     assert!(!s_data.is_empty());
-    assert_eq!(read_regular_file_bounded(&data, 3).expect("exact bound"), b"xyz");
+    assert_eq!(
+        read_regular_file_bounded(&data, 3).expect("exact bound"),
+        b"xyz"
+    );
 
     // Replace path atomically (same size `xyz` -> new inode): after_fd still matches,
     // after_path does NOT match. Must return Interrupted.
@@ -229,9 +236,15 @@ fn n93_source_read_empty_snapshot_and_changed_path_or_fd() {
 fn n93_discovery_is_gemini_session_file_enforces_prefix_ext_and_chats_parent() {
     // Kills N92-BH-FAD-026, N92-BH-FAD-038 (`json || jsonl`), N92-BH-FAD-043 (`== Some("chats")`).
     assert!(is_gemini_session_file(Path::new("/a/chats/session-1.json")));
-    assert!(is_gemini_session_file(Path::new("/a/chats/session-2.jsonl")));
-    assert!(is_gemini_session_file(Path::new("/a/chats/session-3.JSONL")));
-    assert!(!is_gemini_session_file(Path::new("/a/other/session-1.json")));
+    assert!(is_gemini_session_file(Path::new(
+        "/a/chats/session-2.jsonl"
+    )));
+    assert!(is_gemini_session_file(Path::new(
+        "/a/chats/session-3.JSONL"
+    )));
+    assert!(!is_gemini_session_file(Path::new(
+        "/a/other/session-1.json"
+    )));
     assert!(!is_gemini_session_file(Path::new("/a/chats/notes-1.json")));
     assert!(!is_gemini_session_file(Path::new("/a/chats/session-1.txt")));
 }
@@ -349,7 +362,11 @@ fn n93_devin_sessions_db_discovery_distinguishes_db_filename() {
 fn n93_weak_hardened_chatgpt_empty_and_null_bytes_preserve_contract() {
     let tmp = TempDir::new().expect("tempdir");
     let empty_file = tmp.path().join("empty.json");
-    fs::write(&empty_file, json!({"id": "empty-conv", "mapping": {}}).to_string()).expect("write");
+    fs::write(
+        &empty_file,
+        json!({"id": "empty-conv", "mapping": {}}).to_string(),
+    )
+    .expect("write");
     let null_file = tmp.path().join("nullbytes.json");
     fs::write(
         &null_file,
@@ -380,13 +397,21 @@ fn n93_weak_hardened_chatgpt_empty_and_null_bytes_preserve_contract() {
     let convs = connector.scan(&ctx).expect("chatgpt scan");
     // Empty conversation must NOT be emitted; null-byte conversation MUST preserve payload text.
     assert!(
-        !convs.iter().any(|c| c.external_id.as_deref() == Some("empty-conv")),
+        !convs
+            .iter()
+            .any(|c| c.external_id.as_deref() == Some("empty-conv")),
         "empty mapping conversation must be omitted"
     );
-    if let Some(conv) = convs.iter().find(|c| c.external_id.as_deref() == Some("null-conv")) {
+    if let Some(conv) = convs
+        .iter()
+        .find(|c| c.external_id.as_deref() == Some("null-conv"))
+    {
         assert_eq!(conv.messages.len(), 1);
         let content = &conv.messages[0].content;
-        assert!(content.contains("before") && content.contains("after"), "content lost: {content:?}");
+        assert!(
+            content.contains("before") && content.contains("after"),
+            "content lost: {content:?}"
+        );
     }
 }
 
@@ -436,8 +461,10 @@ fn n93_weak_hardened_cursor_and_gemini_empty_and_whitespace_files() {
     let state_db = global_dir.join("state.vscdb");
     {
         let conn = rusqlite::Connection::open(&state_db).expect("create state.vscdb");
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value BLOB);")
-            .expect("schema");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value BLOB);",
+        )
+        .expect("schema");
     }
     let cursor = CursorConnector::new();
     let cursor_ctx = ScanContext::with_roots(

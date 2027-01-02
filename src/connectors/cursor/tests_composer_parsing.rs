@@ -887,4 +887,3 @@ fn parse_workspace_uri_normalizes_windows_drive_prefix_portably() {
         Some(std::path::PathBuf::from("/home/dev/app"))
     );
 }
-

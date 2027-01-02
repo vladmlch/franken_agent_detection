@@ -617,10 +617,15 @@ fn extract_gemini_tokens(extra: &Value, role: &str) -> ExtractedTokenUsage {
         (left, right) => left.or(right),
     };
     extracted.input_tokens = add(uncached, read("tool"));
-    extracted.output_tokens = add(read("output"), read("thoughts"));
+    let thinking = read("thoughts");
+    extracted.output_tokens = add(read("output"), thinking);
     extracted.cache_read_tokens = cached;
-    // Informational subset of output_tokens; total_tokens() does not add it.
-    extracted.thinking_tokens = read("thoughts");
+    // Thinking is an informational subset of a valid inclusive output count.
+    // If both components were reported but their sum overflowed, do not let
+    // total_tokens() mistake that invalid output for genuine thinking-only
+    // usage. A missing output component still accepts recorded thoughts via
+    // add(None, thinking). Raw provider counts remain in the original extra.
+    extracted.thinking_tokens = thinking.filter(|_| extracted.output_tokens.is_some());
     if extracted.has_token_data() {
         extracted.data_source = TokenDataSource::Api;
     }

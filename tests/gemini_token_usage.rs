@@ -138,7 +138,16 @@ fn invalid_cache_splits_and_overflow_do_not_invent_api_counts() {
     let output_overflow = extract(json!({"input": 7, "output": i64::MAX, "thoughts": 1}));
     assert_eq!(output_overflow.input_tokens, Some(7));
     assert_eq!(output_overflow.output_tokens, None);
+    assert_eq!(output_overflow.thinking_tokens, None);
     assert_eq!(output_overflow.total_tokens(), Some(7));
+    assert_eq!(output_overflow.data_source, TokenDataSource::Api);
+
+    let thoughts_only = extract(json!({"input": 7, "thoughts": 1}));
+    assert_eq!(thoughts_only.input_tokens, Some(7));
+    assert_eq!(thoughts_only.output_tokens, Some(1));
+    assert_eq!(thoughts_only.thinking_tokens, Some(1));
+    assert_eq!(thoughts_only.total_tokens(), Some(8));
+    assert_eq!(thoughts_only.data_source, TokenDataSource::Api);
 
     let partial = extract(json!({"input": "malformed", "output": 17, "cached": -3}));
     assert_eq!(partial.input_tokens, None);

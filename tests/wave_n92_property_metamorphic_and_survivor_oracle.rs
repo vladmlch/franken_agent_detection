@@ -1,3 +1,5 @@
+#![cfg(feature = "all-connectors")]
+
 //! Wave N.9.2 Permanent Property-Based / Metamorphic & Survivor-Killing Oracle (FAD)
 //! Targets Wave N.8 survivor clusters in chatgpt.rs, gemini.rs, qwen.rs, codex, and checked_scan.rs.
 

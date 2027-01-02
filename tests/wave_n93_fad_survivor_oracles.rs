@@ -1,3 +1,5 @@
+#![cfg(feature = "all-connectors")]
+
 //! Wave N.9.3 FAD Survivor Remediation & Oracle Suite (`wave_n93_fad_survivor_oracles.rs`).
 //!
 //! Uses only public FAD APIs and synthetic temporary fixtures (zero private session data).

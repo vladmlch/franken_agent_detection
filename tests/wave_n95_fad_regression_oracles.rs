@@ -1,3 +1,5 @@
+#![cfg(feature = "all-connectors")]
+
 //! Wave N.9.5 FAD Work Packages (FAD-N95-WP1 .. FAD-N95-WP5).
 use std::collections::BTreeSet;
 use std::fs;

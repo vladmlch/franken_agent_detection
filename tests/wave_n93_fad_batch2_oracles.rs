@@ -1,3 +1,5 @@
+#![cfg(feature = "all-connectors")]
+
 //! Wave N.9.3 Round 2 FAD Batch 2 Survivor Oracles (`wave_n93_fad_batch2_oracles.rs`).
 //!
 //! Covers the remaining 30 N92 holdout survivors from `n93-triage-125` plus the

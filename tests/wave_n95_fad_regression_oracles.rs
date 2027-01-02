@@ -7,9 +7,10 @@ use std::path::PathBuf;
 
 use franken_agent_detection::{
     AgentDetectOptions, AgentDetectRootOverride, KNOWN_CONNECTORS, NormalizedConversation,
-    NormalizedMessage, PathMapping, canonical_connector_slug, detect_installed_agents,
-    estimate_tokens_from_content, expand_leading_tilde, get_connector_factories,
-    is_gemini_session_file, normalize_model, reindex_messages, summarize_conversation_usage,
+    NormalizedInvocation, NormalizedMessage, PathMapping, canonical_connector_slug,
+    detect_installed_agents, estimate_tokens_from_content, expand_leading_tilde,
+    get_connector_factories, is_gemini_session_file, normalize_model, reindex_messages,
+    summarize_conversation_usage,
 };
 use franken_agent_scan_core::source_read::{
     FileSnapshot, open_regular_file_no_follow, read_regular_file_bounded, verify_snapshot_unchanged,
@@ -114,7 +115,7 @@ fn fad_n95_wp4_token_usage_model_normalization_and_summary_invariants() {
     let empty_est = estimate_tokens_from_content("", "assistant");
     assert_eq!(empty_est.total_tokens().unwrap_or(0), 0);
 
-    let conv = NormalizedConversation {
+    let mut conv = NormalizedConversation {
         agent_slug: "codex".into(),
         external_id: Some("wp4-conv".into()),
         title: Some("WP4".into()),
@@ -129,13 +130,33 @@ fn fad_n95_wp4_token_usage_model_normalization_and_summary_invariants() {
             author: Some("codex".into()),
             created_at: Some(1_700_000_001_000),
             content: "verified response body".into(),
-            extra: json!({"usage": {"input_tokens": 12, "output_tokens": 8}}),
+            extra: json!({"cass": {"token_usage": {"input_tokens": 12, "output_tokens": 8, "reasoning_output_tokens": 3}}}),
             snippets: Vec::new(),
             invocations: Vec::new(),
         }],
     };
+    let mut estimated = conv.messages[0].clone();
+    estimated.idx = 1;
+    estimated.role = "user".into();
+    estimated.content = "12345678".into();
+    estimated.extra = json!({});
+    conv.messages.push(estimated);
     let summary = summarize_conversation_usage(&conv).expect("no overflow");
-    assert!(summary.api_records + summary.estimated_records >= 1);
+    assert_eq!(summary.api_records, 1);
+    assert_eq!(summary.estimated_records, 1);
+    assert_eq!(summary.suppressed_records, 0);
+    assert_eq!(summary.duplicate_records, 0);
+    assert_eq!(summary.unmeasured_records, 0);
+    assert_eq!(summary.api.input_tokens, Some(12));
+    assert_eq!(summary.api.output_tokens, Some(8));
+    assert_eq!(summary.api.thinking_tokens, Some(3));
+    assert_eq!(summary.api.total_tokens().expect("API total"), Some(20));
+    assert_eq!(summary.estimated.input_tokens, Some(2));
+    assert_eq!(summary.estimated.output_tokens, None);
+    assert_eq!(
+        summary.estimated.total_tokens().expect("estimated total"),
+        Some(2)
+    );
 }
 
 #[test]
@@ -161,15 +182,41 @@ fn fad_n95_wp5_path_mapping_separators_and_normalized_roundtrip() {
         NormalizedMessage {
             idx: 42,
             role: "assistant".into(),
-            author: None,
+            author: Some("codex".into()),
             created_at: Some(20),
             content: "second".into(),
-            extra: json!({}),
+            extra: json!({"provider": {"status": "ok"}}),
             snippets: Vec::new(),
-            invocations: Vec::new(),
+            invocations: vec![NormalizedInvocation {
+                kind: "tool".into(),
+                name: "Read".into(),
+                raw_name: Some("read_file".into()),
+                call_id: Some("call-wp5".into()),
+                arguments: Some(json!({"path": "/local/ws/src/lib.rs"})),
+            }],
         },
     ];
     reindex_messages(&mut msgs);
     assert_eq!(msgs[0].idx, 0);
     assert_eq!(msgs[1].idx, 1);
+
+    let encoded = serde_json::to_vec(&msgs).expect("serialize normalized messages");
+    let restored: Vec<NormalizedMessage> =
+        serde_json::from_slice(&encoded).expect("deserialize normalized messages");
+    assert_eq!(restored.len(), 2);
+    assert_eq!((restored[0].idx, restored[1].idx), (0, 1));
+    assert_eq!(restored[0].role, "user");
+    assert_eq!(restored[0].created_at, Some(10));
+    assert_eq!(restored[0].content, "first");
+    assert!(restored[0].invocations.is_empty());
+    assert_eq!(restored[1].role, "assistant");
+    assert_eq!(restored[1].author.as_deref(), Some("codex"));
+    assert_eq!(restored[1].created_at, Some(20));
+    assert_eq!(restored[1].content, "second");
+    assert_eq!(restored[1].extra, json!({"provider": {"status": "ok"}}));
+    assert_eq!(restored[1].invocations, msgs[1].invocations);
+    assert_eq!(
+        restored[1].invocations[0].arguments,
+        Some(json!({"path": "/local/ws/src/lib.rs"}))
+    );
 }

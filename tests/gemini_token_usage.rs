@@ -101,7 +101,7 @@ fn missing_malformed_and_total_only_usage_keep_the_estimation_fallback() {
         json!({"total": 999}),
         json!({"input": "100", "output": null, "cached": false}),
         json!({"input": -1, "output": -2, "thoughts": -3, "tool": -4, "cached": -5}),
-        json!({"input": 0.5, "output": u64::MAX}),
+        json!({"input": 0.5, "output": 0.25}),
     ] {
         let usage = extract(tokens);
         assert_eq!(usage.input_tokens, None);
@@ -118,6 +118,26 @@ fn missing_malformed_and_total_only_usage_keep_the_estimation_fallback() {
         "assistant",
     );
     assert_eq!(snapshot(&no_usage), snapshot(&extract(Value::Null)));
+}
+
+#[test]
+fn oversized_unsigned_usage_is_api_not_malformed_or_estimated() {
+    for output in [i64::MAX as u64 + 1, u64::MAX] {
+        let usage = extract(json!({"input": 0.5, "output": output}));
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.output_tokens, None);
+        assert_eq!(usage.thinking_tokens, None);
+        assert_eq!(usage.total_tokens(), None);
+        assert_eq!(usage.data_source, TokenDataSource::Api);
+        assert_eq!(usage.model_name.as_deref(), Some("gemini-2.5-pro"));
+
+        let partial = extract(json!({"input": 7, "output": output, "thoughts": 1}));
+        assert_eq!(partial.input_tokens, Some(7));
+        assert_eq!(partial.output_tokens, None);
+        assert_eq!(partial.thinking_tokens, None);
+        assert_eq!(partial.total_tokens(), Some(7));
+        assert_eq!(partial.data_source, TokenDataSource::Api);
+    }
 }
 
 #[test]

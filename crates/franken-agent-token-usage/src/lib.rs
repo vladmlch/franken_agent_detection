@@ -554,10 +554,11 @@ enum RawApiCount {
 
 impl RawApiCount {
     fn read(value: Option<&Value>) -> Self {
-        match value.and_then(Value::as_u64) {
-            Some(value) => i64::try_from(value).map_or(Self::TooLarge, Self::Known),
-            None => Self::Missing,
-        }
+        value
+            .and_then(Value::as_u64)
+            .map_or(Self::Missing, |value| {
+                i64::try_from(value).map_or(Self::TooLarge, Self::Known)
+            })
     }
 
     fn or_else(self, alias: impl FnOnce() -> Self) -> Self {

@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{Map, Value, json};
 
-use crate::connectors::unwrap_skill_invocations;
-use crate::types::{NormalizedInvocation, NormalizedMessage};
+use franken_agent_scan_core::utils::unwrap_skill_invocations;
+use franken_agent_types::{NormalizedInvocation, NormalizedMessage};
 
 /// Codex includes cache reads/writes in input and reasoning in output. Keep the
 /// native counters on the attachment and split cache only during extraction.
@@ -94,10 +94,6 @@ pub(super) struct Identity {
 }
 
 impl NativeHistory {
-    pub(super) fn duplicates(&self) -> &HashSet<usize> {
-        &self.duplicates
-    }
-
     /// Record a proven duplicate before accounting sees it. A command's
     /// completed projection often arrives after the model-call usage report;
     /// it must not open another billable response window.
@@ -266,9 +262,7 @@ impl NativeHistory {
                     .find(|(index, m)| {
                         !self.duplicates.contains(index)
                             && compatible(m)
-                            && m.extra
-                                .pointer("/cass/record_type")
-                                .and_then(Value::as_str)
+                            && m.extra.pointer("/cass/record_type").and_then(Value::as_str)
                                 == Some("item_completed")
                             && matches!(m.author.as_deref(), Some("reasoning" | "plan"))
                     })
@@ -816,7 +810,10 @@ mod wave_n93_internal_oracles {
         assert_eq!(counts.output, None);
 
         let att = counts.attachment();
-        assert_eq!(att.get("cached_input_tokens").and_then(Value::as_i64), Some(42));
+        assert_eq!(
+            att.get("cached_input_tokens").and_then(Value::as_i64),
+            Some(42)
+        );
     }
 
     #[test]
@@ -865,12 +862,22 @@ mod n93_a04_003_tests {
     #[test]
     fn n93_a04_003_attach_usage_skips_incompatible_reasoning() {
         let mut history = NativeHistory::default();
-        let mut messages = vec![reasoning_message("thread-1", "turn-OTHER", "item_completed")];
+        let mut messages = vec![reasoning_message(
+            "thread-1",
+            "turn-OTHER",
+            "item_completed",
+        )];
         let usage = usage_record("thread-1", "turn-1", "resp-1");
         history.attach_usage(&usage, Some(1_700_000_000_123), &mut messages);
         assert_eq!(messages.len(), 2);
         assert!(messages[0].extra.pointer("/cass/token_usage").is_none());
-        assert_eq!(messages[1].extra.pointer("/cass/usage_only").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            messages[1]
+                .extra
+                .pointer("/cass/usage_only")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
     }
 
     #[test]
@@ -880,13 +887,25 @@ mod n93_a04_003_tests {
         let usage = usage_record("thread-1", "turn-1", "resp-1");
         history_ok.attach_usage(&usage, Some(1_700_000_000_123), &mut messages_ok);
         assert_eq!(messages_ok.len(), 1);
-        assert_eq!(messages_ok[0].extra.pointer("/cass/usage_response_id").and_then(Value::as_str), Some("resp-1"));
+        assert_eq!(
+            messages_ok[0]
+                .extra
+                .pointer("/cass/usage_response_id")
+                .and_then(Value::as_str),
+            Some("resp-1")
+        );
 
         let mut history_no = NativeHistory::default();
         let mut messages_no = vec![reasoning_message("thread-1", "turn-1", "response_item")];
         history_no.attach_usage(&usage, Some(1_700_000_000_123), &mut messages_no);
         assert_eq!(messages_no.len(), 2);
-        assert_eq!(messages_no[1].extra.pointer("/cass/usage_only").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            messages_no[1]
+                .extra
+                .pointer("/cass/usage_only")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
     }
 
     #[test]

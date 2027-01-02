@@ -11,9 +11,8 @@ use tempfile::TempDir;
 use super::CodexConnector;
 #[cfg(feature = "codex-zstd")]
 use super::discovery::RolloutFormat;
-use crate::connectors::Connector;
-use crate::connectors::scan::ScanContext;
-use crate::types::NormalizedConversation;
+use franken_agent_scan_core::{Connector, ScanContext};
+use franken_agent_types::NormalizedConversation;
 
 #[cfg(not(feature = "codex-zstd"))]
 #[test]
@@ -43,6 +42,7 @@ mod compressed_rollouts {
         fs::create_dir_all(plain.parent().unwrap()).unwrap();
         let text = fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
                 .join("fixtures/codex")
                 .join(FIXTURE),
         )

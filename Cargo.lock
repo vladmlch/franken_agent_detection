@@ -262,6 +262,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "franken-agent-codex"
+version = "0.3.11"
+dependencies = [
+ "anyhow",
+ "dirs",
+ "franken-agent-discovery",
+ "franken-agent-scan-core",
+ "franken-agent-token-usage",
+ "franken-agent-types",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "walkdir",
+ "zstd",
+]
+
+[[package]]
 name = "franken-agent-detection"
 version = "0.3.11"
 dependencies = [
@@ -272,6 +289,7 @@ dependencies = [
  "chrono",
  "dirs",
  "dotenvy",
+ "franken-agent-codex",
  "franken-agent-discovery",
  "franken-agent-scan-core",
  "franken-agent-sqlite",
@@ -310,10 +328,14 @@ name = "franken-agent-scan-core"
 version = "0.3.11"
 dependencies = [
  "anyhow",
+ "chrono",
+ "franken-agent-sqlite",
  "franken-agent-types",
  "once_cell",
  "serde_json",
  "tempfile",
+ "tracing",
+ "walkdir",
 ]
 
 [[package]]

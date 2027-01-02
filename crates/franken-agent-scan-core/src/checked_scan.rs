@@ -15,16 +15,16 @@ use std::path::Path;
 
 use anyhow::{Result, anyhow};
 
-#[cfg(feature = "_sqlite-sync")]
-use super::sqlite_sync;
-#[cfg(feature = "_sqlite-sync")]
-use crate::types::NormalizedConversation;
+#[cfg(feature = "sqlite-scan")]
+use franken_agent_sqlite as sqlite_sync;
+#[cfg(feature = "sqlite-scan")]
+use franken_agent_types::NormalizedConversation;
 
 /// The F9 empty-store rule in streaming form: whether `path` is a valid but
 /// empty store that scans to `Ok` with no sessions (one debug line) instead
 /// of reaching the connector's read — the same skip
 /// [`collect_databases_checked`] applies before invoking `load`.
-#[cfg(any(feature = "cursor", feature = "opencode", feature = "devin"))]
+#[cfg(feature = "sqlite-scan")]
 pub fn skip_provably_empty_store(connector: &str, path: &Path) -> bool {
     if sqlite_sync::store_is_provably_empty(path) {
         tracing::debug!(
@@ -311,7 +311,6 @@ fn collect_read_dir_entries_or_record_failures(
 /// Read one required directory while retaining both open and per-entry
 /// iteration failures for the final scan result. Broken symlink entries are
 /// skipped after being recorded, matching [`checked_walk`].
-#[cfg(any(feature = "devin", test))]
 pub fn read_dir_entries_or_record_failure(
     failures: &mut ScanFailures,
     path: &Path,
@@ -426,7 +425,7 @@ pub fn walk_dir_entry_or_record_failure(
 /// empty-store matrix (0-byte, no-tables, schema drift, non-database) in
 /// one place. Silence `dead_code` for the non-test build accordingly.
 #[allow(dead_code)]
-#[cfg(feature = "_sqlite-sync")]
+#[cfg(feature = "sqlite-scan")]
 pub fn collect_databases_checked<P: AsRef<Path>>(
     connector: &str,
     paths: impl IntoIterator<Item = P>,
@@ -593,7 +592,7 @@ mod core_tests {
     }
 }
 
-#[cfg(all(test, feature = "_sqlite-sync"))]
+#[cfg(all(test, feature = "sqlite-scan"))]
 mod tests {
     use super::*;
     use anyhow::anyhow;
@@ -659,10 +658,7 @@ mod tests {
         // A real database file whose schema holds no tables at all.
         let no_tables = dir.path().join("no_tables.db");
         {
-            let conn = crate::connectors::sqlite_sync::Connection::open(
-                no_tables.to_string_lossy().as_ref(),
-            )
-            .unwrap();
+            let conn = sqlite_sync::Connection::open(no_tables.to_string_lossy().as_ref()).unwrap();
             conn.execute("CREATE TABLE schema_marker (x INTEGER);")
                 .unwrap();
             conn.execute("DROP TABLE schema_marker;").unwrap();
@@ -676,9 +672,7 @@ mod tests {
         // Schema drift: some tables, none of this connector's.
         let drift = dir.path().join("drift.db");
         {
-            let conn =
-                crate::connectors::sqlite_sync::Connection::open(drift.to_string_lossy().as_ref())
-                    .unwrap();
+            let conn = sqlite_sync::Connection::open(drift.to_string_lossy().as_ref()).unwrap();
             conn.execute("CREATE TABLE unrelated_table (x INTEGER);")
                 .unwrap();
             drop(conn);

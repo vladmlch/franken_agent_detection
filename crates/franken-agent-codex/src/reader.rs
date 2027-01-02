@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use super::super::jsonl::recover_jsonl_suffix;
-use super::super::utils::MAX_SCAN_FILE_BYTES;
+use franken_agent_scan_core::jsonl_recovery::recover_jsonl_suffix;
+use franken_agent_scan_core::utils::MAX_SCAN_FILE_BYTES;
 
 const PROGRESS_LINE_STRIDE: usize = 1024;
 type IncompleteTailRecovery<'a> = (&'a Path, fn(&Path) -> bool);
@@ -658,9 +658,8 @@ impl<'a, R: BufRead> Records<'a, R> {
                 }
                 Err(error) => {
                     if !had_invalid_utf8 {
-                        let physical_line = decoded
-                            .strip_suffix('\n')
-                            .map_or(decoded.as_ref(), |line| {
+                        let physical_line =
+                            decoded.strip_suffix('\n').map_or(decoded.as_ref(), |line| {
                                 line.strip_suffix('\r').unwrap_or(line)
                             });
                         let mut recovered = recover_jsonl_suffix(physical_line).records.into_iter();

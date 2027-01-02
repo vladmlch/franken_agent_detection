@@ -10,14 +10,15 @@ use super::parse::{parse_rollout_segment, update_time_bounds};
 use super::reader::{self, rollout_session_path};
 use super::segments;
 use super::subagent::{SubagentEvidence, conversation_title, thread_metadata};
-use crate::connectors::scan::{
+use franken_agent_scan_core::checked_scan::ScanFailures;
+use franken_agent_scan_core::scan::{
     DiscoveredSourceFile, DiscoveredSourceRole, ScanContext, ScanRoot, SourceCompletion,
     SourceScanHooks,
 };
-use crate::connectors::utils::{
+use franken_agent_scan_core::utils::{
     dedupe_path_key, env_path_nonempty, excluded_scan_paths_from_env, path_is_excluded,
 };
-use crate::types::{NormalizedConversation, NormalizedMessage};
+use franken_agent_types::{NormalizedConversation, NormalizedMessage, reindex_messages};
 
 /// How a rollout file holds its records, from its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +148,7 @@ impl CodexConnector {
         dirs::home_dir().map(|home| home.join(".codex"))
     }
 
+    #[cfg(test)]
     pub(super) fn home() -> PathBuf {
         Self::default_home().unwrap_or_default()
     }
@@ -180,14 +182,14 @@ impl CodexConnector {
                 physical_paths: Vec::new(),
                 jsonl_files: HashSet::new(),
             },
-            &mut crate::connectors::checked_scan::ScanFailures::sources("Codex"),
+            &mut ScanFailures::sources("Codex"),
         )
     }
 
     fn rollout_files_checked(
         root: &Path,
         exclusions: &CodexScanExclusions,
-        failures: &mut crate::connectors::checked_scan::ScanFailures,
+        failures: &mut ScanFailures,
     ) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let sessions = Self::sessions_dir(root);
@@ -240,7 +242,7 @@ impl CodexConnector {
     pub(super) fn rollout_candidates(
         ctx: &ScanContext,
         exclusions: &CodexScanExclusions,
-        failures: &mut crate::connectors::checked_scan::ScanFailures,
+        failures: &mut ScanFailures,
     ) -> Vec<segments::Candidate> {
         let mut out = Vec::new();
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
@@ -409,8 +411,7 @@ impl CodexConnector {
 
     pub(super) fn discover_sources(ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         let excluded_paths = CodexScanExclusions::from_env()?;
-        let mut failures =
-            crate::connectors::checked_scan::ScanFailures::sources("Codex discovery");
+        let mut failures = ScanFailures::sources("Codex discovery");
         let mut out = Vec::new();
 
         for thread in segments::group(Self::rollout_candidates(
@@ -488,7 +489,9 @@ fn merge_thread_segments(
         let Some(segment_format) = RolloutFormat::of(&segment.path) else {
             continue;
         };
-        let Some(parsed) = parse_rollout_segment(&segment.path, segment_format, ctx, incomplete_tail_recovery)? else {
+        let Some(parsed) =
+            parse_rollout_segment(&segment.path, segment_format, ctx, incomplete_tail_recovery)?
+        else {
             continue;
         };
         messages.extend(parsed.messages);
@@ -506,7 +509,7 @@ fn merge_thread_segments(
             subagent = Some(ev);
         }
     }
-    crate::types::reindex_messages(&mut messages);
+    reindex_messages(&mut messages);
     Ok(MergedThread {
         messages,
         started_at,
@@ -523,7 +526,7 @@ pub(super) fn scan_codex_with_hooks(
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
 ) -> Result<()> {
     let excluded_paths = CodexScanExclusions::from_env()?;
-    let mut failures = crate::connectors::checked_scan::ScanFailures::sources("Codex");
+    let mut failures = ScanFailures::sources("Codex");
 
     for thread in segments::group(CodexConnector::rollout_candidates(
         ctx,

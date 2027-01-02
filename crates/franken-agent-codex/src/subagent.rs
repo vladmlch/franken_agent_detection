@@ -3,8 +3,8 @@ use serde_json::Value;
 use super::CodexConnector;
 use super::discovery::RolloutFormat;
 use super::segments;
-use crate::connectors::utils::is_injected_context_message;
-use crate::types::NormalizedMessage;
+use franken_agent_scan_core::utils::is_injected_context_message;
+use franken_agent_types::NormalizedMessage;
 
 /// The thread's first real user prompt, or its first message when every prompt
 /// is injected context.

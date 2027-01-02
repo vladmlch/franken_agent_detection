@@ -1,4 +1,4 @@
-//! Pair duplicate Codex prompt records, never repeated prompt text globally.
+//! Pair duplicate Codex prompt records without deduplicating repeated prompts globally.
 //!
 //! Old rollouts can write a prompt through both `event_msg/user_message` and
 //! `response_item/user`. Text is not a session-wide identity: users routinely

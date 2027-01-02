@@ -1,7 +1,9 @@
 //! Enforce the byte budget during I/O, not after an unbounded allocation.
 
-use std::io::{self, Read};
-use std::path::Path;
+use std::{
+    io::{self, Read},
+    path::Path,
+};
 
 use super::MAX_SCAN_FILE_BYTES;
 

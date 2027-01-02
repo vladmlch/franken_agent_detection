@@ -7,9 +7,8 @@ use tempfile::TempDir;
 
 use super::CodexConnector;
 use super::discovery::FileScanMetadata;
-use crate::connectors::Connector;
-use crate::connectors::scan::{DiscoveredSourceRole, ScanContext, ScanRoot};
-use crate::connectors::token_extraction::{TokenDataSource, extract_codex_tokens};
+use franken_agent_scan_core::{Connector, DiscoveredSourceRole, ScanContext, ScanRoot};
+use franken_agent_token_usage::{TokenDataSource, extract_codex_tokens};
 
 // =====================================================
 // Constructor Tests
@@ -307,6 +306,7 @@ fn scan_parses_modern_response_item_output_text_and_tool_calls() {
     // `custom_tool_call`, `custom_tool_call_output`). None of these were
     // captured before, silently dropping assistant output and tool activity.
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
         .join("fixtures")
         .join("codex");
 
@@ -1432,7 +1432,11 @@ fn wave_l_emits_reasoning_summary_and_skips_encrypted() {
     );
     std::fs::write(sessions.join("rollout-reasoning.jsonl"), body).unwrap();
     let connector = CodexConnector::new();
-    let ctx = ScanContext::with_roots(dir.path().to_path_buf(), vec![ScanRoot::local(dir.path().to_path_buf())], None);
+    let ctx = ScanContext::with_roots(
+        dir.path().to_path_buf(),
+        vec![ScanRoot::local(dir.path().to_path_buf())],
+        None,
+    );
     let convs = connector.scan(&ctx).unwrap();
     assert_eq!(convs.len(), 1);
     assert_eq!(convs[0].messages.len(), 2);

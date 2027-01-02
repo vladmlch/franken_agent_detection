@@ -7,7 +7,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::types::{NormalizedInvocation, NormalizedMessage};
+use franken_agent_types::{NormalizedInvocation, NormalizedMessage};
 
 fn label<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str().filter(|text| !text.is_empty())

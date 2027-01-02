@@ -9,13 +9,12 @@ use super::reader;
 use super::subagent::{SubagentEvidence, classify_session_meta};
 use super::token_usage_accumulation;
 use super::user_prompts;
-use crate::connectors::scan::ScanContext;
-use crate::connectors::utils::read_capped;
-use crate::connectors::{
-    extract_invocations_from_content_blocks, flatten_content, parse_timestamp,
+use franken_agent_scan_core::ScanContext;
+use franken_agent_scan_core::utils::{
+    extract_invocations_from_content_blocks, flatten_content, parse_timestamp, read_capped,
     unwrap_skill_invocations,
 };
-use crate::types::{NormalizedInvocation, NormalizedMessage};
+use franken_agent_types::{NormalizedInvocation, NormalizedMessage};
 
 impl CodexConnector {
     pub(super) fn is_token_usage_target_message(message: &NormalizedMessage) -> bool {
@@ -295,9 +294,7 @@ pub(super) fn parse_rollout_segment(
 
                         match payload_type {
                             Some(
-                                "web_search_call"
-                                | "local_shell_call"
-                                | "tool_search_call"
+                                "web_search_call" | "local_shell_call" | "tool_search_call"
                                 | "tool_search_output",
                             ) => {
                                 if let Some(message) = super::response_items::parse(&val, created) {
@@ -386,14 +383,17 @@ pub(super) fn parse_rollout_segment(
                             // entries while skipping encrypted-only reasoning records.
                             Some("reasoning") => {
                                 let mut parts: Vec<String> = Vec::new();
-                                if let Some(arr) = payload.get("summary").and_then(|v| v.as_array()) {
+                                if let Some(arr) = payload.get("summary").and_then(|v| v.as_array())
+                                {
                                     for item in arr {
                                         if let Some(t) = item.as_str() {
                                             let tr = t.trim();
                                             if !tr.is_empty() {
                                                 parts.push(tr.to_string());
                                             }
-                                        } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                                        } else if let Some(t) =
+                                            item.get("text").and_then(|v| v.as_str())
+                                        {
                                             let tr = t.trim();
                                             if !tr.is_empty() {
                                                 parts.push(tr.to_string());
